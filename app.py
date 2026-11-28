@@ -3,6 +3,7 @@ import pandas as pd
 import numpy as np
 import requests
 import io
+import os
 import time
 import warnings
 from datetime import datetime, timedelta, date
@@ -43,11 +44,45 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # -------------------------------------------------------------
+# LOCAL INCREMENTAL CACHE DIRECTORIES
+# -------------------------------------------------------------
+CACHE_ROOT = "dhan_market_cache"
+DAILY_CACHE_DIR = os.path.join(CACHE_ROOT, "daily")
+INTRA25_CACHE_DIR = os.path.join(CACHE_ROOT, "intraday_25m")
+INTRA5_CACHE_DIR = os.path.join(CACHE_ROOT, "intraday_5m")
+
+for d in [DAILY_CACHE_DIR, INTRA25_CACHE_DIR, INTRA5_CACHE_DIR]:
+    os.makedirs(d, exist_ok=True)
+
+def _load_cached_df(filepath):
+    if os.path.exists(filepath):
+        try:
+            df = pd.read_pickle(filepath)
+            if isinstance(df, pd.DataFrame) and not df.empty:
+                return df.sort_index()
+        except Exception:
+            pass
+    return None
+
+def _save_cached_df(df, filepath):
+    if df is not None and not df.empty:
+        try:
+            df = df[~df.index.duplicated(keep='last')].sort_index()
+            df.to_pickle(filepath)
+        except Exception:
+            pass
+
+def get_cache_stats():
+    d_cnt = len(os.listdir(DAILY_CACHE_DIR)) if os.path.exists(DAILY_CACHE_DIR) else 0
+    i25_cnt = len(os.listdir(INTRA25_CACHE_DIR)) if os.path.exists(INTRA25_CACHE_DIR) else 0
+    i5_cnt = len(os.listdir(INTRA5_CACHE_DIR)) if os.path.exists(INTRA5_CACHE_DIR) else 0
+    return d_cnt, i25_cnt, i5_cnt
+
+# -------------------------------------------------------------
 # 1. NSE UNIVERSE (NIFTY 200 / NIFTY 500 / ALL NSE EQ) & DHAN MAPPING
 # -------------------------------------------------------------
 @st.cache_data(ttl=86400)
 def get_dhan_scrip_master():
-    """Fetches DhanHQ Scrip Master and returns a dict of {SYMBOL: SECURITY_ID} for all NSE EQ equities."""
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
     dhan_map = {}
     try:
@@ -72,7 +107,6 @@ def get_dhan_scrip_master():
 
 @st.cache_data(ttl=86400)
 def fetch_nse_symbol_list(universe_choice):
-    """Fetches constituent symbols for Nifty 200, Nifty 500, or All NSE Listed EQ Stocks."""
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
     urls = []
     symbol_col = "Symbol"
@@ -88,7 +122,6 @@ def fetch_nse_symbol_list(universe_choice):
             "https://archives.nseindia.com/content/indices/ind_nifty500list.csv"
         ]
     else:
-        # All NSE Listed Equities (includes stocks outside Nifty 500)
         urls = ["https://archives.nseindia.com/content/equities/EQUITY_L.csv"]
         symbol_col = "SYMBOL"
 
@@ -121,7 +154,7 @@ def get_mapped_universe(universe_choice):
         return [(sym, dhan_map[sym]) for sym in fallback if sym in dhan_map]
 
 # -------------------------------------------------------------
-# 2. DHANHQ DATA FETCHERS (LTP + DAILY + 125M + 5M INTRADAY)
+# 2. INCREMENTAL DHANHQ DATA FETCHERS (DELTA SYNC + CACHE)
 # -------------------------------------------------------------
 def fetch_dhan_ltp_batch(security_ids, client_id, access_token):
     url = "https://api.dhan.co/v2/marketfeed/ltp"
@@ -148,7 +181,7 @@ def fetch_dhan_ltp_batch(security_ids, client_id, access_token):
             pass
     return ltp_dict
 
-def fetch_dhan_daily_history(security_id, access_token, from_dt, to_dt):
+def _api_fetch_daily_range(security_id, access_token, from_dt, to_dt):
     url = "https://api.dhan.co/v2/charts/historical"
     headers = {
         "Content-Type": "application/json",
@@ -183,8 +216,56 @@ def fetch_dhan_daily_history(security_id, access_token, from_dt, to_dt):
     except Exception:
         return None
 
-def fetch_dhan_intraday_raw(security_id, access_token, from_dt, to_dt, interval="25"):
-    """Fetches raw intraday bars from DhanHQ /v2/charts/intraday in 85-day chunks."""
+def fetch_dhan_daily_incremental(security_id, access_token, req_from_dt, req_to_dt):
+    """
+    Checks disk cache first. Only downloads missing older history or missing
+    recent days since the last cached timestamp. Returns (df_slice, api_called_bool).
+    """
+    cache_path = os.path.join(DAILY_CACHE_DIR, f"{security_id}.pkl")
+    cached_df = _load_cached_df(cache_path)
+    api_called = False
+
+    req_from_ts = pd.Timestamp(req_from_dt.date()).tz_localize("Asia/Kolkata")
+    req_to_ts = pd.Timestamp(req_to_dt.date()).tz_localize("Asia/Kolkata") + pd.Timedelta(hours=23, minutes=59)
+
+    if cached_df is None or cached_df.empty:
+        df_new = _api_fetch_daily_range(security_id, access_token, req_from_dt, req_to_dt)
+        api_called = True
+        if df_new is not None and not df_new.empty:
+            _save_cached_df(df_new, cache_path)
+            cached_df = df_new
+        else:
+            return None, api_called
+    else:
+        pieces = [cached_df]
+        first_cached = cached_df.index[0]
+        last_cached = cached_df.index[-1]
+
+        # 1. Backfill earlier history if user increased lookback window
+        if req_from_ts < (first_cached - pd.Timedelta(days=3)):
+            df_older = _api_fetch_daily_range(security_id, access_token, req_from_dt, first_cached.to_pydatetime())
+            api_called = True
+            if df_older is not None and not df_older.empty:
+                pieces.append(df_older)
+
+        # 2. Forward-fill only missing recent days since last_cached
+        if last_cached.date() < req_to_dt.date() or (last_cached.date() == req_to_dt.date() and datetime.now().hour >= 15):
+            delta_start = last_cached.to_pydatetime() - timedelta(days=1)
+            df_newer = _api_fetch_daily_range(security_id, access_token, delta_start, req_to_dt)
+            api_called = True
+            if df_newer is not None and not df_newer.empty:
+                pieces.append(df_newer)
+
+        if len(pieces) > 1:
+            merged = pd.concat(pieces)
+            merged = merged[~merged.index.duplicated(keep='last')].sort_index()
+            _save_cached_df(merged, cache_path)
+            cached_df = merged
+
+    sliced = cached_df[(cached_df.index >= req_from_ts) & (cached_df.index <= req_to_ts)]
+    return sliced, api_called
+
+def _api_fetch_intraday_chunks(security_id, access_token, from_dt, to_dt, interval="25"):
     url = "https://api.dhan.co/v2/charts/intraday"
     headers = {
         "Content-Type": "application/json",
@@ -229,10 +310,65 @@ def fetch_dhan_intraday_raw(security_id, access_token, from_dt, to_dt, interval=
     df_raw = df_raw[~df_raw.index.duplicated(keep='last')]
     return df_raw.between_time("09:15", "15:29")
 
-def fetch_dhan_125m_history(security_id, access_token, from_dt, to_dt):
-    df_25 = fetch_dhan_intraday_raw(security_id, access_token, from_dt, to_dt, interval="25")
+def fetch_dhan_intraday_incremental(security_id, access_token, req_from_dt, req_to_dt, interval="25"):
+    """
+    Incremental delta-sync for 25-minute and 5-minute intraday bars.
+    Appends only newly formed candles since the last cached timestamp.
+    """
+    folder = INTRA25_CACHE_DIR if str(interval) == "25" else INTRA5_CACHE_DIR
+    cache_path = os.path.join(folder, f"{security_id}.pkl")
+    cached_df = _load_cached_df(cache_path)
+    api_called = False
+
+    req_from_ts = pd.Timestamp(req_from_dt.date()).tz_localize("Asia/Kolkata")
+    req_to_ts = pd.Timestamp(req_to_dt.date()).tz_localize("Asia/Kolkata") + pd.Timedelta(hours=23, minutes=59)
+
+    if cached_df is None or cached_df.empty:
+        df_new = _api_fetch_intraday_chunks(security_id, access_token, req_from_dt, req_to_dt, interval=interval)
+        api_called = True
+        if df_new is not None and not df_new.empty:
+            _save_cached_df(df_new, cache_path)
+            cached_df = df_new
+        else:
+            return None, api_called
+    else:
+        pieces = [cached_df]
+        first_cached = cached_df.index[0]
+        last_cached = cached_df.index[-1]
+
+        # Backfill older intraday data if requested range extends earlier than cache
+        if req_from_ts < (first_cached - pd.Timedelta(days=3)):
+            df_older = _api_fetch_intraday_chunks(security_id, access_token, req_from_dt, first_cached.to_pydatetime(), interval=interval)
+            api_called = True
+            if df_older is not None and not df_older.empty:
+                pieces.append(df_older)
+
+        # Fetch only new intraday candles since last_cached
+        now_ist = pd.Timestamp.now(tz="Asia/Kolkata")
+        needs_forward_sync = (
+            last_cached.date() < req_to_dt.date() or
+            (last_cached.date() == now_ist.date() and (now_ist - last_cached) > pd.Timedelta(minutes=5) and last_cached.hour < 15)
+        )
+        if needs_forward_sync:
+            delta_from = last_cached.to_pydatetime().replace(tzinfo=None) - timedelta(hours=1)
+            df_newer = _api_fetch_intraday_chunks(security_id, access_token, delta_from, req_to_dt, interval=interval)
+            api_called = True
+            if df_newer is not None and not df_newer.empty:
+                pieces.append(df_newer)
+
+        if len(pieces) > 1:
+            merged = pd.concat(pieces)
+            merged = merged[~merged.index.duplicated(keep='last')].sort_index()
+            _save_cached_df(merged, cache_path)
+            cached_df = merged
+
+    sliced = cached_df[(cached_df.index >= req_from_ts) & (cached_df.index <= req_to_ts)]
+    return sliced, api_called
+
+def fetch_dhan_125m_incremental(security_id, access_token, req_from_dt, req_to_dt):
+    df_25, api_called = fetch_dhan_intraday_incremental(security_id, access_token, req_from_dt, req_to_dt, interval="25")
     if df_25 is None or df_25.empty:
-        return None
+        return None, api_called
 
     df_125 = df_25.resample("125min", origin="start_day", offset="9h15min").agg({
         "Open": "first",
@@ -241,7 +377,7 @@ def fetch_dhan_125m_history(security_id, access_token, from_dt, to_dt):
         "Close": "last",
         "Volume": "sum"
     }).dropna(subset=["Open", "Close"])
-    return df_125
+    return df_125, api_called
 
 # -------------------------------------------------------------
 # 3. PATTERN DETECTION (Shared by Live & Backtester)
@@ -421,7 +557,7 @@ def detect_live_demand_zones(df, symbol, cmp, min_price=60.0, base_ratio_max=0.4
     return surviving[:2]
 
 # -------------------------------------------------------------
-# 4. CHRONOLOGICAL INTRADAY-AWARE BACKTESTER ENGINE
+# 4. CHRONOLOGICAL INTRADAY-AWARE BACKTESTER ENGINE (CACHED)
 # -------------------------------------------------------------
 def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
                                   entry_start_dt, entry_end_dt,
@@ -429,28 +565,25 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
                                   min_price, base_ratio_max, leg_ratio_min,
                                   bo_pct, min_move_pct, gap_up_pct,
                                   buffer_pct, allow_pause):
-    """
-    Exit Strategy Options:
-      - "1:1 Target" -> Hold until 1:1 Target or SL (Distal - 1%) is hit.
-      - "1:2 Target" -> Hold until 1:2 Target or SL (Distal - 1%) is hit.
-      - "1:2 or Exit at End of Day" -> Same-day intraday exit: if neither SL nor 1:2 Target
-        is hit during the entry day, exit at the closing price of the entry day (15:25/15:30 IST).
-    """
     is_eod_exit = (exit_strategy_choice == "1:2 or Exit at End of Day")
     rr_ratio = 1 if exit_strategy_choice == "1:1 Target" else 2
+    any_api_call = False
 
     now_dt = datetime.now()
     if timeframe == "Daily (1D)":
         hist_start = entry_start_dt - timedelta(days=365 * 2)
-        df_tf = fetch_dhan_daily_history(sid, access_token, hist_start, now_dt)
+        df_tf, called_tf = fetch_dhan_daily_incremental(sid, access_token, hist_start, now_dt)
         is_intra = False
     else:
         hist_start = entry_start_dt - timedelta(days=90)
-        df_tf = fetch_dhan_125m_history(sid, access_token, hist_start, now_dt)
+        df_tf, called_tf = fetch_dhan_125m_incremental(sid, access_token, hist_start, now_dt)
         is_intra = True
 
+    if called_tf:
+        any_api_call = True
+
     if df_tf is None or len(df_tf) < 5:
-        return []
+        return [], any_api_call
 
     patterns = extract_all_valid_dz_patterns(
         df_tf, min_price, base_ratio_max, leg_ratio_min, bo_pct,
@@ -468,7 +601,7 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
 
         proximal = p["proximal"]
         distal = p["distal"]
-        sl_price = distal * 0.99  # SL is strictly 1% below Distal line
+        sl_price = distal * 0.99  # SL is 1% below Distal line
         risk_per_share = proximal - sl_price
         if risk_per_share <= 0:
             continue
@@ -495,9 +628,12 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
         if not (entry_start_dt.date() <= trigger_date_only <= entry_end_dt.date()):
             continue
 
+        # Incremental 5-min fetch only when a zone actually triggers inside the target dates
         if df_5m_cache is None:
             fetch_from = datetime.combine(entry_start_dt.date() - timedelta(days=2), datetime.min.time())
-            df_5m_cache = fetch_dhan_intraday_raw(sid, access_token, fetch_from, now_dt, interval="5")
+            df_5m_cache, called_5m = fetch_dhan_intraday_incremental(sid, access_token, fetch_from, now_dt, interval="5")
+            if called_5m:
+                any_api_call = True
 
         exact_entry_ts = trigger_bar_ts
         outcome = "Open (Active)"
@@ -509,7 +645,6 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
         if df_5m_cache is not None and not df_5m_cache.empty:
             post_trigger_5m = df_5m_cache[df_5m_cache.index >= earliest_possible_ts]
             
-            # Pinpoint exact 5-minute candle where Proximal was first hit (e.g., 11:00 AM)
             entry_5m_idx = None
             for idx_5m, (ts_5m, r_5m) in enumerate(post_trigger_5m.iterrows()):
                 if r_5m['Low'] <= tripwire:
@@ -521,14 +656,12 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
                 entry_day_date = exact_entry_ts.date()
                 entry_candle = post_trigger_5m.iloc[entry_5m_idx]
 
-                # Track movement strictly AFTER exact_entry_ts (ignoring all price movement before entry)
                 if entry_candle['Low'] <= sl_price:
                     outcome = "Unsuccessful (SL Hit)"
                     exit_ts_str = exact_entry_ts.strftime("%Y-%m-%d %H:%M")
                     exit_price = sl_price
                 else:
                     if is_eod_exit:
-                        # Restrict forward bars strictly to the SAME DAY after entry timestamp
                         same_day_subsequent_5m = post_trigger_5m.iloc[entry_5m_idx + 1:]
                         same_day_subsequent_5m = same_day_subsequent_5m[same_day_subsequent_5m.index.date == entry_day_date]
 
@@ -548,7 +681,6 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
                                 break
 
                         if not hit_during_day:
-                            # Exit at same-day closing candle
                             same_day_all_5m = df_5m_cache[df_5m_cache.index.date == entry_day_date]
                             if not same_day_all_5m.empty:
                                 last_bar_ts = same_day_all_5m.index[-1]
@@ -565,7 +697,6 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
                             else:
                                 outcome = "Breakeven (EOD Close)"
                     else:
-                        # Multi-day hold until 1:1 or 1:2 Target or SL is hit
                         subsequent_5m = post_trigger_5m.iloc[entry_5m_idx + 1:]
                         for ts_after, r_after in subsequent_5m.iterrows():
                             if r_after['Low'] <= sl_price:
@@ -579,7 +710,6 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
                                 exit_price = target_price
                                 break
         else:
-            # Fallback if 5m intraday history is unavailable
             post_tf = sub_tf[sub_tf.index >= trigger_bar_ts]
             if is_eod_exit:
                 same_day_tf = post_tf[post_tf.index.date == trigger_date_only]
@@ -634,14 +764,25 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
             "Net P&L (₹)": round(pnl, 2)
         })
 
-    return trades_found
+    return trades_found, any_api_call
 
 # -------------------------------------------------------------
-# 5. SIDEBAR: DHAN CREDENTIALS, UNIVERSE SELECTION & RULES
+# 5. SIDEBAR: DHAN CREDENTIALS, CACHE MANAGER & RULES
 # -------------------------------------------------------------
 st.sidebar.title("🔐 DhanHQ API Credentials")
 dhan_client_id = st.sidebar.text_input("Dhan Client ID", type="password")
 dhan_access_token = st.sidebar.text_input("Dhan Access Token", type="password")
+
+st.sidebar.markdown("---")
+st.sidebar.title("💾 Incremental Data Cache")
+d_cnt, i25_cnt, i5_cnt = get_cache_stats()
+st.sidebar.caption(f"Stored locally: **{d_cnt}** Daily | **{i25_cnt}** 25m | **{i5_cnt}** 5m files. Repeat scans only fetch new delta candles.")
+if st.sidebar.button("🗑️ Clear Local Data Cache"):
+    import shutil
+    shutil.rmtree(CACHE_ROOT, ignore_errors=True)
+    for d in [DAILY_CACHE_DIR, INTRA25_CACHE_DIR, INTRA5_CACHE_DIR]:
+        os.makedirs(d, exist_ok=True)
+    st.sidebar.success("Cache cleared!")
 
 st.sidebar.markdown("---")
 st.sidebar.title("🌐 Stock Universe & Price Filter")
@@ -658,7 +799,6 @@ selected_universe = st.sidebar.selectbox(
     help="Applies across Daily Scanner, 125-Min Scanner, and Backtester."
 )
 
-# Automatically enforce CMP > ₹100 when 'All Nifty Stocks' is selected, while keeping it editable
 default_min_price = 100.0 if selected_universe.startswith("All Nifty") else 60.0
 min_cmp = st.sidebar.number_input(
     "Minimum Stock Price (CMP > ₹)",
@@ -691,8 +831,8 @@ allow_pause_candle = st.sidebar.selectbox("Allow 1 Pause Base Candle", [True, Fa
 # -------------------------------------------------------------
 # 6. MAIN UI: DAILY DZ | 125-MIN DZ | STRATEGY BACKTESTER
 # -------------------------------------------------------------
-st.title("🎯 NSE Demand Zone Engine (Daily, 125m & Backtester)")
-st.caption(f"Universe: **{selected_universe}** (CMP > ₹{min_cmp:.0f}) • Gap-Up (≥{gap_up_min_pct}%) Leg-Out Rule • Chronological Backtester")
+st.title("🎯 NSE Demand Zone Engine (Incremental Cache + Backtester)")
+st.caption(f"Universe: **{selected_universe}** (CMP > ₹{min_cmp:.0f}) • Smart Delta-Sync Cache • Gap-Up (≥{gap_up_min_pct}%) Leg-Out Rule")
 
 if "daily_results" not in st.session_state:
     st.session_state.daily_results = pd.DataFrame()
@@ -740,19 +880,24 @@ with tab_daily:
                 (sym, sid) for sym, sid in scan_universe
                 if (sid not in ltp_map) or (ltp_map[sid] > min_cmp)
             ]
-            st.info(f"Pre-filtered {len(scan_universe)} stocks down to **{len(eligible_universe)}** stocks with CMP > ₹{min_cmp:.0f}.")
+            st.info(f"Scanning **{len(eligible_universe)}** stocks (CMP > ₹{min_cmp:.0f}) using incremental local cache...")
 
             progress = st.progress(0.0)
             status = st.empty()
             daily_hits = []
+            api_calls_made = 0
             now_dt = datetime.now()
             from_dt = now_dt - timedelta(days=int(daily_years * 365 + 15))
 
             for idx, (sym, sid) in enumerate(eligible_universe):
-                status.text(f"Daily Scan [{idx+1}/{len(eligible_universe)}]: NSE:{sym}...")
+                status.text(f"Daily Scan [{idx+1}/{len(eligible_universe)}]: NSE:{sym} (API calls: {api_calls_made})...")
                 live_cmp = ltp_map.get(sid)
 
-                df_d = fetch_dhan_daily_history(sid, dhan_access_token, from_dt, now_dt)
+                df_d, called = fetch_dhan_daily_incremental(sid, dhan_access_token, from_dt, now_dt)
+                if called:
+                    api_calls_made += 1
+                    time.sleep(0.08)
+
                 if df_d is not None and not df_d.empty:
                     cmp_to_use = live_cmp if live_cmp is not None else float(df_d['Close'].iloc[-1])
                     if cmp_to_use > min_cmp:
@@ -770,10 +915,9 @@ with tab_daily:
                         )
                         daily_hits.extend(zones)
 
-                time.sleep(0.08)
                 progress.progress((idx + 1) / len(eligible_universe))
 
-            status.success(f"Daily Scan Complete! Found {len(daily_hits)} untested Daily Demand Zones in {selected_universe}.")
+            status.success(f"Daily Scan Complete! Found {len(daily_hits)} untested zones ({api_calls_made} incremental API updates made).")
             st.session_state.daily_results = pd.DataFrame(daily_hits)
 
     if not st.session_state.daily_results.empty:
@@ -847,19 +991,24 @@ with tab_125m:
                 (sym, sid) for sym, sid in scan_universe
                 if (sid not in ltp_map) or (ltp_map[sid] > min_cmp)
             ]
-            st.info(f"Pre-filtered {len(scan_universe)} stocks down to **{len(eligible_universe)}** stocks with CMP > ₹{min_cmp:.0f}.")
+            st.info(f"Scanning **{len(eligible_universe)}** stocks (CMP > ₹{min_cmp:.0f}) using incremental local cache...")
 
             progress = st.progress(0.0)
             status = st.empty()
             m125_hits = []
+            api_calls_made = 0
             now_dt = datetime.now()
             from_dt = now_dt - timedelta(days=m125_days)
 
             for idx, (sym, sid) in enumerate(eligible_universe):
-                status.text(f"125m Scan [{idx+1}/{len(eligible_universe)}]: NSE:{sym}...")
+                status.text(f"125m Scan [{idx+1}/{len(eligible_universe)}]: NSE:{sym} (API calls: {api_calls_made})...")
                 live_cmp = ltp_map.get(sid)
 
-                df_125 = fetch_dhan_125m_history(sid, dhan_access_token, from_dt, now_dt)
+                df_125, called = fetch_dhan_125m_incremental(sid, dhan_access_token, from_dt, now_dt)
+                if called:
+                    api_calls_made += 1
+                    time.sleep(0.08)
+
                 if df_125 is not None and not df_125.empty:
                     cmp_to_use = live_cmp if live_cmp is not None else float(df_125['Close'].iloc[-1])
                     if cmp_to_use > min_cmp:
@@ -877,10 +1026,9 @@ with tab_125m:
                         )
                         m125_hits.extend(zones)
 
-                time.sleep(0.08)
                 progress.progress((idx + 1) / len(eligible_universe))
 
-            status.success(f"125-Min Scan Complete! Found {len(m125_hits)} untested 125m Demand Zones in {selected_universe}.")
+            status.success(f"125-Min Scan Complete! Found {len(m125_hits)} untested zones ({api_calls_made} incremental API updates made).")
             st.session_state.m125_results = pd.DataFrame(m125_hits)
 
     if not st.session_state.m125_results.empty:
@@ -927,11 +1075,11 @@ with tab_125m:
         st.info("Select your Stock Universe in the sidebar and click **'⚡ Scan 125-Min Demand Zones'**.")
 
 # =============================================================
-# TAB 3: STRATEGY BACKTESTER (DAILY & 125-MIN)
+# TAB 3: STRATEGY BACKTESTER (DAILY & 125-MIN - INCREMENTAL CACHE)
 # =============================================================
 with tab_bt:
     st.subheader("🧪 Chronological Strategy Backtester (Daily & 125-Min)")
-    st.caption(f"Testing Universe: **{selected_universe}** (CMP > ₹{min_cmp:.0f}) • Ignores pre-entry movement on entry day • SL = Distal - 1%")
+    st.caption(f"Testing Universe: **{selected_universe}** (CMP > ₹{min_cmp:.0f}) • Uses Local Delta-Sync Cache (Only Downloads New Candles)")
 
     bt_col1, bt_col2, bt_col3, bt_col4 = st.columns([1.1, 1.2, 1.1, 1.6])
     with bt_col1:
@@ -939,124 +1087,4 @@ with tab_bt:
     with bt_col2:
         date_mode = st.radio("Entry Date Filter Mode", ["Specific Date", "Date Range"], horizontal=True)
     with bt_col3:
-        risk_per_trade = st.number_input("Risk Per Trade (₹)", min_value=500, max_value=1000000, value=5000, step=500)
-    with bt_col4:
-        exit_strategy = st.selectbox(
-            "Exit Strategy",
-            ["1:1 Target", "1:2 Target", "1:2 or Exit at End of Day"],
-            index=2,
-            help="In '1:2 or Exit at End of Day', if neither SL nor 1:2 Target is hit during the entry day, the trade is exited at the same day's closing price."
-        )
-
-    d_col1, d_col2, d_col3 = st.columns([1.2, 1.2, 1.6])
-    today_dt = date.today()
-    if date_mode == "Specific Date":
-        with d_col1:
-            specific_entry_date = st.date_input("Select Entry Date", value=today_dt - timedelta(days=5), max_value=today_dt)
-            entry_start = datetime.combine(specific_entry_date, datetime.min.time())
-            entry_end = datetime.combine(specific_entry_date, datetime.max.time())
-        with d_col2:
-            st.write("")
-    else:
-        with d_col1:
-            start_entry_date = st.date_input("Entry From Date", value=today_dt - timedelta(days=30), max_value=today_dt)
-        with d_col2:
-            end_entry_date = st.date_input("Entry To Date", value=today_dt, max_value=today_dt)
-        entry_start = datetime.combine(start_entry_date, datetime.min.time())
-        entry_end = datetime.combine(end_entry_date, datetime.max.time())
-
-    with d_col3:
-        st.write("")
-        run_bt = st.button("🔬 Run Chronological Backtest", type="primary", use_container_width=True)
-
-    bt_bo = 0.01 if bt_tf == "Daily (1D)" else 0.005
-    bt_move = 7.0 if bt_tf == "Daily (1D)" else 3.5
-
-    if run_bt:
-        if not dhan_client_id or not dhan_access_token:
-            st.error("Please enter your **Dhan Client ID** and **Dhan Access Token** in the left sidebar.")
-        elif entry_start > entry_end:
-            st.error("'Entry From Date' cannot be after 'Entry To Date'.")
-        else:
-            scan_universe = mapped_stocks[:max_stocks]
-            sec_ids = [sid for _, sid in scan_universe]
-            with st.spinner("Pre-filtering stocks by CMP via DhanHQ MarketFeed..."):
-                ltp_map = fetch_dhan_ltp_batch(sec_ids, dhan_client_id, dhan_access_token)
-
-            eligible_universe = [
-                (sym, sid) for sym, sid in scan_universe
-                if (sid not in ltp_map) or (ltp_map[sid] > min_cmp)
-            ]
-            st.info(f"Running backtest on **{len(eligible_universe)}** stocks (CMP > ₹{min_cmp:.0f}) from `{selected_universe}`.")
-
-            progress = st.progress(0.0)
-            status = st.empty()
-            bt_all_trades = []
-
-            for idx, (sym, sid) in enumerate(eligible_universe):
-                status.text(f"Backtesting [{idx+1}/{len(eligible_universe)}]: NSE:{sym}...")
-                sym_trades = backtest_symbol_chronological(
-                    sym, sid, dhan_access_token, bt_tf,
-                    entry_start, entry_end,
-                    risk_per_trade=risk_per_trade,
-                    exit_strategy_choice=exit_strategy,
-                    min_price=min_cmp,
-                    base_ratio_max=base_body_pct / 100.0,
-                    leg_ratio_min=leg_body_pct / 100.0,
-                    bo_pct=bt_bo,
-                    min_move_pct=bt_move,
-                    gap_up_pct=gap_up_min_pct / 100.0,
-                    buffer_pct=test_buffer_pct / 100.0,
-                    allow_pause=allow_pause_candle
-                )
-                bt_all_trades.extend(sym_trades)
-                time.sleep(0.09)
-                progress.progress((idx + 1) / len(eligible_universe))
-
-            status.success(f"Backtest Complete! Evaluated {len(bt_all_trades)} triggered trades during the selected period.")
-            st.session_state.bt_results = pd.DataFrame(bt_all_trades)
-
-    if not st.session_state.bt_results.empty:
-        df_bt = st.session_state.bt_results.copy()
-
-        total_trades = len(df_bt)
-        successful_trades = len(df_bt[df_bt["Status"].str.contains("Successful")])
-        unsuccessful_trades = len(df_bt[df_bt["Status"].str.contains("Unsuccessful")])
-        open_trades = total_trades - successful_trades - unsuccessful_trades
-        total_pnl = df_bt["Net P&L (₹)"].sum()
-
-        pnl_class = "win-text" if total_pnl >= 0 else "loss-text"
-
-        s1, s2, s3, s4, s5 = st.columns(5)
-        s1.markdown(f'<div class="metric-box"><div class="metric-val">{total_trades}</div><div class="metric-lbl">Total Trades</div></div>', unsafe_allow_html=True)
-        s2.markdown(f'<div class="metric-box"><div class="metric-val win-text">{successful_trades}</div><div class="metric-lbl">Successful</div></div>', unsafe_allow_html=True)
-        s3.markdown(f'<div class="metric-box"><div class="metric-val loss-text">{unsuccessful_trades}</div><div class="metric-lbl">Unsuccessful</div></div>', unsafe_allow_html=True)
-        s4.markdown(f'<div class="metric-box"><div class="metric-val">{open_trades}</div><div class="metric-lbl">Still Open</div></div>', unsafe_allow_html=True)
-        s5.markdown(f'<div class="metric-box"><div class="metric-val {pnl_class}">₹{total_pnl:,.2f}</div><div class="metric-lbl">Total Profit / Loss</div></div>', unsafe_allow_html=True)
-
-        st.markdown("### 📜 Backtest Trade Ledger")
-        st.dataframe(
-            df_bt.style.format({
-                "Entry (Proximal)": "₹{:.2f}",
-                "Distal": "₹{:.2f}",
-                "SL (Distal - 1%)": "₹{:.2f}",
-                "Target": "₹{:.2f}",
-                "Exit Price": "₹{:.2f}",
-                "Net P&L (₹)": "₹{:,.2f}"
-            }).map(
-                lambda v: "color: #10b981; font-weight: bold;" if "Successful" in str(v) else ("color: #ef4444; font-weight: bold;" if "Unsuccessful" in str(v) else ""),
-                subset=["Status"]
-            ),
-            use_container_width=True,
-            height=460
-        )
-
-        st.download_button(
-            "📥 Download Backtest Ledger CSV",
-            data=df_bt.to_csv(index=False).encode('utf-8'),
-            file_name=f"Dhan_DZ_Backtest_{bt_tf.split()[0]}_{selected_universe.split()[0]}_{datetime.now().strftime('%Y-%m-%d')}.csv",
-            mime="text/csv",
-            use_container_width=True
-        )
-    else:
-        st.info("Configure your Stock Universe in the sidebar and your backtest settings above, then click **'🔬 Run Chronological Backtest'**.")
+        risk_per_trade = st.number_input("Risk Per Trade (₹)", min_value=50
