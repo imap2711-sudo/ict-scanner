@@ -485,10 +485,28 @@ def fetch_dhan_125m_incremental(security_id, access_token, req_from_dt, req_to_d
     )
     if df_25 is None or df_25.empty:
         return None, api_called
-    df_125 = df_25.resample("125min", origin="start_day", offset="9h15min").agg({
+    return build_125m_bars(df_25), api_called
+
+
+def build_125m_bars(df_25):
+    """
+    Session-aligned 125-minute candles: every trading day is cut at 09:15, 11:20, 13:25.
+    (pandas resample('125min') runs one continuous grid across days, and 1440 min is not a
+    multiple of 125, so the grid drifts each day and bars get labelled e.g. 07:30 or 11:40.)
+    """
+    ts = df_25.index
+    mins = np.asarray(ts.hour * 60 + ts.minute) - (9 * 60 + 15)
+    keep = (mins >= 0) & (mins < 375)
+    df_25 = df_25[keep]
+    mins = mins[keep]
+    if df_25.empty:
+        return None
+    edge = df_25.index.normalize() + pd.to_timedelta(9 * 60 + 15 + (mins // 125) * 125, unit="m")
+    out = df_25.groupby(edge).agg({
         "Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"
     }).dropna(subset=["Open", "Close"])
-    return df_125, api_called
+    out.index.name = None
+    return out
 
 
 # -------------------------------------------------------------
@@ -765,11 +783,13 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
         outcome = "Open (Active)"
         exit_ts_str = "-"
         exit_price = last_close
+        fill_src = f"{'125m' if is_intra else 'Daily'} bars (no 5m data)"
 
         if has5:
             earliest = trigger_bar_ts if is_intra else pd.Timestamp(trigger_date_only).tz_localize(IST)
             s5 = int(idx5.searchsorted(earliest, side="left"))
             e = _first_true(l5 <= tripwire, s5)
+            fill_src = "5m" if e >= 0 else "5m (no touch found)"
 
             if e >= 0:
                 exact_entry_ts = idx5[e]
@@ -837,7 +857,8 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
             "Status": outcome,
             "Exit Timestamp": exit_ts_str,
             "Exit Price": round(exit_price, 2),
-            "Net P&L (₹)": round(pnl, 2)
+            "Net P&L (₹)": round(pnl, 2),
+            "Fill Source": fill_src
         })
 
     return trades_found, any_api_call
@@ -1247,6 +1268,15 @@ with tab_bt:
         s3.markdown(f'<div class="metric-box"><div class="metric-val loss-text">{unsuccessful_trades}</div><div class="metric-lbl">Unsuccessful</div></div>', unsafe_allow_html=True)
         s4.markdown(f'<div class="metric-box"><div class="metric-val">{open_trades}</div><div class="metric-lbl">Still Open</div></div>', unsafe_allow_html=True)
         s5.markdown(f'<div class="metric-box"><div class="metric-val {pnl_class}">₹{total_pnl:,.2f}</div><div class="metric-lbl">Total Profit / Loss</div></div>', unsafe_allow_html=True)
+
+        if "Fill Source" in df_bt.columns:
+            n_fb = int(df_bt["Fill Source"].str.contains("no 5m data").sum())
+            if n_fb:
+                st.warning(
+                    f"{n_fb} of {total_trades} trades had no 5-minute data, so entry/exit times and results come "
+                    f"from the coarser {bt_tf} bars and are only approximate. This usually means the 5-minute "
+                    f"download failed (rate limit or API error). Run the backtest again to retry; completed "
+                    f"downloads are cached.")
 
         st.markdown("### 📜 Backtest Trade Ledger")
         bt_cfg = {
