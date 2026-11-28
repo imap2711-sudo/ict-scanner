@@ -7,8 +7,11 @@ import os
 import gzip
 import pickle
 import time
+import json
+import threading
 import warnings
-from datetime import datetime, timedelta, date
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta
 
 warnings.filterwarnings('ignore')
 
@@ -45,6 +48,67 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
+IST = "Asia/Kolkata"
+WORKERS = 6            # worker threads (the API rate limiter is what really paces network calls)
+MAX_STYLED_ROWS = 800  # pandas Styler is very slow on big tables; skip colouring above this
+
+# -------------------------------------------------------------
+# NETWORK: shared session + global rate limiter (survives Streamlit reruns)
+# -------------------------------------------------------------
+class _RateLimiter:
+    def __init__(self, rps=4.0):
+        self.interval = 1.0 / rps
+        self.lock = threading.Lock()
+        self.next_t = 0.0
+        self.retries = 0
+        self.failures = 0
+
+    def set_rate(self, rps):
+        self.interval = 1.0 / max(0.5, float(rps))
+
+    def wait(self):
+        with self.lock:
+            now = time.monotonic()
+            t = max(now, self.next_t)
+            self.next_t = t + self.interval
+        delay = t - now
+        if delay > 0:
+            time.sleep(delay)
+
+
+@st.cache_resource
+def get_net():
+    s = requests.Session()
+    ad = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=16)
+    s.mount("https://", ad)
+    s.mount("http://", ad)
+    return s, _RateLimiter()
+
+
+SESSION, LIMITER = get_net()
+
+
+def _post_json(url, headers, payload, timeout=(5, 15), retries=3):
+    """POST with global rate limiting + retry/backoff on 429/5xx. Returns parsed JSON or None."""
+    for attempt in range(retries):
+        LIMITER.wait()
+        try:
+            res = SESSION.post(url, json=payload, headers=headers, timeout=timeout)
+            if res.status_code == 200:
+                return res.json()
+            if res.status_code in (429, 500, 502, 503, 504):
+                LIMITER.retries += 1
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            LIMITER.failures += 1
+            return None
+        except Exception:
+            LIMITER.retries += 1
+            time.sleep(0.5 * (attempt + 1))
+    LIMITER.failures += 1
+    return None
+
+
 # -------------------------------------------------------------
 # IST MARKET CLOCK & PERSISTENT INCREMENTAL CACHE
 # -------------------------------------------------------------
@@ -52,29 +116,64 @@ CACHE_ROOT = "dhan_market_cache"
 DAILY_CACHE_DIR = os.path.join(CACHE_ROOT, "daily")
 INTRA25_CACHE_DIR = os.path.join(CACHE_ROOT, "intraday_25m")
 INTRA5_CACHE_DIR = os.path.join(CACHE_ROOT, "intraday_5m")
+SYNC_FILE = os.path.join(CACHE_ROOT, "sync_meta.json")
+_KIND_DIR = {"daily": DAILY_CACHE_DIR, "i25": INTRA25_CACHE_DIR, "i5": INTRA5_CACHE_DIR}
 
-for d in [DAILY_CACHE_DIR, INTRA25_CACHE_DIR, INTRA5_CACHE_DIR]:
+for d in _KIND_DIR.values():
     os.makedirs(d, exist_ok=True)
 
+
+@st.cache_resource
+def get_sync_state():
+    data = {}
+    try:
+        with open(SYNC_FILE) as f:
+            data = json.load(f)
+    except Exception:
+        pass
+    return {"data": data, "lock": threading.Lock()}
+
+
+SYNC = get_sync_state()
+
+
+def sync_get(key):
+    return SYNC["data"].get(key)
+
+
+def sync_set(key, val):
+    with SYNC["lock"]:
+        SYNC["data"][key] = val
+
+
+def sync_save():
+    with SYNC["lock"]:
+        try:
+            os.makedirs(CACHE_ROOT, exist_ok=True)
+            tmp = SYNC_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(SYNC["data"], f)
+            os.replace(tmp, SYNC_FILE)
+        except Exception:
+            pass
+
+
 def get_ist_now():
-    return pd.Timestamp.now(tz="Asia/Kolkata").to_pydatetime().replace(tzinfo=None)
+    return pd.Timestamp.now(tz=IST).to_pydatetime().replace(tzinfo=None)
+
 
 def get_expected_latest_market_date():
-    """
-    Returns the latest NSE trading date that should exist in data:
-    - Before 09:15 IST on a weekday -> previous business day
-    - Saturday -> Friday
-    - Sunday -> Friday
-    """
+    """Latest NSE trading date that should exist in data (weekend / pre-market aware)."""
     now_ist = get_ist_now()
     dt = now_ist.date()
-    if now_ist.weekday() == 5:  # Saturday
+    if now_ist.weekday() == 5:
         return dt - timedelta(days=1)
-    elif now_ist.weekday() == 6:  # Sunday
+    elif now_ist.weekday() == 6:
         return dt - timedelta(days=2)
     elif now_ist.hour < 9 or (now_ist.hour == 9 and now_ist.minute < 15):
         return dt - timedelta(days=3 if now_ist.weekday() == 0 else 1)
     return dt
+
 
 def is_market_live_now():
     now_ist = get_ist_now()
@@ -82,6 +181,7 @@ def is_market_live_now():
         return False
     mins = now_ist.hour * 60 + now_ist.minute
     return (9 * 60 + 15) <= mins <= (15 * 60 + 35)
+
 
 def _load_cached_df(filepath):
     if os.path.exists(filepath):
@@ -93,19 +193,23 @@ def _load_cached_df(filepath):
             pass
     return None
 
+
 def _save_cached_df(df, filepath):
     if df is not None and not df.empty:
         try:
             df = df[~df.index.duplicated(keep='last')].sort_index()
-            df.to_pickle(filepath)
+            tmp = f"{filepath}.{threading.get_ident()}.tmp"
+            df.to_pickle(tmp)
+            os.replace(tmp, filepath)  # atomic: a killed/hung run can't leave a corrupt pickle
         except Exception:
             pass
 
+
 def get_cache_stats():
-    d_cnt = len(os.listdir(DAILY_CACHE_DIR)) if os.path.exists(DAILY_CACHE_DIR) else 0
-    i25_cnt = len(os.listdir(INTRA25_CACHE_DIR)) if os.path.exists(INTRA25_CACHE_DIR) else 0
-    i5_cnt = len(os.listdir(INTRA5_CACHE_DIR)) if os.path.exists(INTRA5_CACHE_DIR) else 0
-    return d_cnt, i25_cnt, i5_cnt
+    def cnt(p):
+        return sum(1 for f in os.listdir(p) if f.endswith(".pkl")) if os.path.exists(p) else 0
+    return cnt(DAILY_CACHE_DIR), cnt(INTRA25_CACHE_DIR), cnt(INTRA5_CACHE_DIR)
+
 
 def export_cache_bundle_bytes():
     bundle = {"daily": {}, "intraday_25m": {}, "intraday_5m": {}}
@@ -115,12 +219,11 @@ def export_cache_bundle_bytes():
                 df = _load_cached_df(os.path.join(folder, fname))
                 if df is not None:
                     bundle[key][fname] = df
-    raw = pickle.dumps(bundle)
-    return gzip.compress(raw)
+    return gzip.compress(pickle.dumps(bundle))
+
 
 def import_cache_bundle_bytes(compressed_bytes):
-    raw = gzip.decompress(compressed_bytes)
-    bundle = pickle.loads(raw)
+    bundle = pickle.loads(gzip.decompress(compressed_bytes))
     restored = 0
     for key, folder in [("daily", DAILY_CACHE_DIR), ("intraday_25m", INTRA25_CACHE_DIR), ("intraday_5m", INTRA5_CACHE_DIR)]:
         for fname, df in bundle.get(key, {}).items():
@@ -132,56 +235,55 @@ def import_cache_bundle_bytes(compressed_bytes):
                 restored += 1
     return restored
 
+
 # -------------------------------------------------------------
-# 1. NSE UNIVERSE (NIFTY 200 / NIFTY 500 / ALL NSE EQ) & DHAN MAPPING
+# 1. NSE UNIVERSE & DHAN MAPPING
+#    (cached functions RAISE on failure so a failed download is never cached for 24h)
 # -------------------------------------------------------------
-@st.cache_data(ttl=86400)
+@st.cache_data(ttl=86400, show_spinner="Loading Dhan scrip master...")
+def _fetch_scrip_master():
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    res = requests.get("https://images.dhan.co/api-data/api-scrip-master.csv", headers=headers, timeout=(10, 90))
+    res.raise_for_status()
+    df = pd.read_csv(
+        io.StringIO(res.text), low_memory=False,
+        usecols=['SEM_EXM_EXCH_ID', 'SEM_SERIES', 'SEM_TRADING_SYMBOL', 'SEM_SMST_SECURITY_ID']
+    )
+    df = df[
+        (df['SEM_EXM_EXCH_ID'].astype(str).str.strip() == 'NSE') &
+        (df['SEM_SERIES'].astype(str).str.strip() == 'EQ')
+    ].copy()
+    df['SYM'] = df['SEM_TRADING_SYMBOL'].astype(str).str.strip().str.upper()
+    df['SID'] = df['SEM_SMST_SECURITY_ID'].astype(str).str.strip()
+    df = df[df['SYM'] != ""].drop_duplicates('SYM')
+    return dict(zip(df['SYM'], df['SID']))
+
+
 def get_dhan_scrip_master():
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-    dhan_map = {}
     try:
-        master_url = "https://images.dhan.co/api-data/api-scrip-master.csv"
-        res_m = requests.get(master_url, headers=headers, timeout=25)
-        df_m = pd.read_csv(io.StringIO(res_m.text), low_memory=False)
-        
-        df_eq = df_m[
-            (df_m['SEM_EXM_EXCH_ID'].astype(str).str.strip() == 'NSE') &
-            (df_m['SEM_SERIES'].astype(str).str.strip() == 'EQ')
-        ].copy()
-        
-        df_eq['SYM_CLEAN'] = df_eq['SEM_TRADING_SYMBOL'].astype(str).str.strip().str.upper()
-        for _, row in df_eq.iterrows():
-            sym = row['SYM_CLEAN']
-            sec_id = str(row['SEM_SMST_SECURITY_ID']).strip()
-            if sym and sym not in dhan_map:
-                dhan_map[sym] = sec_id
-    except Exception:
-        pass
-    return dhan_map
+        return _fetch_scrip_master()
+    except Exception as e:
+        st.sidebar.warning(f"Could not load Dhan scrip master ({e}). It will retry on next interaction.")
+        return {}
 
-@st.cache_data(ttl=86400)
-def fetch_nse_symbol_list(universe_choice):
+
+@st.cache_data(ttl=86400, show_spinner="Loading NSE symbol list...")
+def _fetch_nse_symbol_list(universe_choice):
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-    urls = []
     symbol_col = "Symbol"
-
     if universe_choice == "Nifty 200":
-        urls = [
-            "https://niftyindices.com/IndexConstituent/ind_nifty200list.csv",
-            "https://archives.nseindia.com/content/indices/ind_nifty200list.csv"
-        ]
+        urls = ["https://niftyindices.com/IndexConstituent/ind_nifty200list.csv",
+                "https://archives.nseindia.com/content/indices/ind_nifty200list.csv"]
     elif universe_choice == "Nifty 500":
-        urls = [
-            "https://niftyindices.com/IndexConstituent/ind_nifty500list.csv",
-            "https://archives.nseindia.com/content/indices/ind_nifty500list.csv"
-        ]
+        urls = ["https://niftyindices.com/IndexConstituent/ind_nifty500list.csv",
+                "https://archives.nseindia.com/content/indices/ind_nifty500list.csv"]
     else:
         urls = ["https://archives.nseindia.com/content/equities/EQUITY_L.csv"]
         symbol_col = "SYMBOL"
 
     for url in urls:
         try:
-            res = requests.get(url, headers=headers, timeout=15)
+            res = requests.get(url, headers=headers, timeout=(5, 15))
             df = pd.read_csv(io.StringIO(res.text))
             df.columns = [c.strip() for c in df.columns]
             if universe_choice.startswith("All Nifty") and "SERIES" in df.columns:
@@ -192,8 +294,15 @@ def fetch_nse_symbol_list(universe_choice):
                 return syms
         except Exception:
             continue
+    raise RuntimeError("NSE symbol list unavailable")
 
-    return None
+
+def fetch_nse_symbol_list(universe_choice):
+    try:
+        return _fetch_nse_symbol_list(universe_choice)
+    except Exception:
+        return None
+
 
 def get_mapped_universe(universe_choice):
     dhan_map = get_dhan_scrip_master()
@@ -207,8 +316,9 @@ def get_mapped_universe(universe_choice):
         fallback = ["RELIANCE", "TCS", "HDFCBANK", "ICICIBANK", "BHARTIARTL", "INFY", "ITC", "SBIN", "BANKINDIA"]
         return [(sym, dhan_map[sym]) for sym in fallback if sym in dhan_map]
 
+
 # -------------------------------------------------------------
-# 2. SMART INCREMENTAL DHANHQ DATA FETCHERS (ZERO-REDUNDANCY)
+# 2. INCREMENTAL DHANHQ FETCHERS (rate-limited, retried, thread-safe)
 # -------------------------------------------------------------
 def fetch_dhan_ltp_batch(security_ids, client_id, access_token):
     url = "https://api.dhan.co/v2/marketfeed/ltp"
@@ -220,205 +330,154 @@ def fetch_dhan_ltp_batch(security_ids, client_id, access_token):
     }
     ltp_dict = {}
     int_ids = [int(sid) for sid in security_ids]
-    
-    for chunk_start in range(0, len(int_ids), 500):
+    for n, chunk_start in enumerate(range(0, len(int_ids), 500)):
+        if n:
+            time.sleep(1.1)  # quote endpoint allows ~1 request/sec
         chunk = int_ids[chunk_start:chunk_start + 500]
-        payload = {"NSE_EQ": chunk}
-        try:
-            res = requests.post(url, json=payload, headers=headers, timeout=15)
-            if res.status_code == 200:
-                data = res.json().get("data", {}).get("NSE_EQ", {})
-                for k, v in data.items():
-                    if isinstance(v, dict) and "last_price" in v:
-                        ltp_dict[str(k)] = float(v["last_price"])
-        except Exception:
-            pass
+        j = _post_json(url, headers, {"NSE_EQ": chunk})
+        if not j:
+            continue
+        data = (j.get("data") or {}).get("NSE_EQ", {})
+        for k, v in data.items():
+            if isinstance(v, dict) and "last_price" in v:
+                ltp_dict[str(k)] = float(v["last_price"])
     return ltp_dict
 
+
+def _df_from_payload(j):
+    ts = j.get("timestamp")
+    if not ts:
+        return pd.DataFrame()
+    df = pd.DataFrame({
+        "Open": j["open"], "High": j["high"], "Low": j["low"], "Close": j["close"],
+        "Volume": j.get("volume", [0] * len(ts))
+    })
+    df.index = pd.to_datetime(ts, unit="s", utc=True).tz_convert(IST)
+    return df.sort_index()
+
+
 def _api_fetch_daily_range(security_id, access_token, from_dt, to_dt):
-    url = "https://api.dhan.co/v2/charts/historical"
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "access-token": access_token.strip()
-    }
+    """Returns DataFrame (possibly empty = no data) or None on request failure."""
+    headers = {"Content-Type": "application/json", "Accept": "application/json",
+               "access-token": access_token.strip()}
     payload = {
-        "securityId": str(security_id),
-        "exchangeSegment": "NSE_EQ",
-        "instrument": "EQUITY",
-        "expiryCode": 0,
-        "oi": False,
-        "fromDate": from_dt.strftime("%Y-%m-%d"),
-        "toDate": to_dt.strftime("%Y-%m-%d")
+        "securityId": str(security_id), "exchangeSegment": "NSE_EQ", "instrument": "EQUITY",
+        "expiryCode": 0, "oi": False,
+        "fromDate": from_dt.strftime("%Y-%m-%d"), "toDate": to_dt.strftime("%Y-%m-%d")
     }
+    j = _post_json("https://api.dhan.co/v2/charts/historical", headers, payload)
+    if j is None:
+        return None
     try:
-        res = requests.post(url, json=payload, headers=headers, timeout=12)
-        if res.status_code != 200:
-            return None
-        j = res.json()
-        if not j.get("timestamp"):
-            return None
-        df = pd.DataFrame({
-            "Open": j["open"],
-            "High": j["high"],
-            "Low": j["low"],
-            "Close": j["close"],
-            "Volume": j.get("volume", [0]*len(j["timestamp"]))
-        })
-        df.index = pd.to_datetime(j["timestamp"], unit="s", utc=True).tz_convert("Asia/Kolkata")
-        return df.sort_index()
+        return _df_from_payload(j)
     except Exception:
         return None
 
-def fetch_dhan_daily_incremental(security_id, access_token, req_from_dt, req_to_dt, force_refresh=False):
-    """
-    Smart Delta-Sync for Daily OHLC:
-    - Recognizes weekends, holidays, and pre-market hours so completed Fridays
-      are NOT re-fetched on Saturday/Sunday/Monday morning.
-    - Only downloads missing earlier dates or new trading days since last_cached.
-    """
-    cache_path = os.path.join(DAILY_CACHE_DIR, f"{security_id}.pkl")
-    cached_df = None if force_refresh else _load_cached_df(cache_path)
-    api_called = False
-
-    req_from_ts = pd.Timestamp(req_from_dt.date()).tz_localize("Asia/Kolkata")
-    req_to_ts = pd.Timestamp(req_to_dt.date()).tz_localize("Asia/Kolkata") + pd.Timedelta(hours=23, minutes=59)
-    expected_latest_dt = min(req_to_dt.date(), get_expected_latest_market_date())
-
-    if cached_df is None or cached_df.empty:
-        df_new = _api_fetch_daily_range(security_id, access_token, req_from_dt, req_to_dt)
-        api_called = True
-        if df_new is not None and not df_new.empty:
-            _save_cached_df(df_new, cache_path)
-            cached_df = df_new
-        else:
-            return None, api_called
-    else:
-        pieces = [cached_df]
-        first_cached = cached_df.index[0]
-        last_cached = cached_df.index[-1]
-
-        # 1. Backfill earlier history only if requested window extends earlier than cached start
-        if req_from_ts < (first_cached - pd.Timedelta(days=4)):
-            df_older = _api_fetch_daily_range(security_id, access_token, req_from_dt, first_cached.to_pydatetime())
-            api_called = True
-            if df_older is not None and not df_older.empty:
-                pieces.append(df_older)
-
-        # 2. Forward-fill only if cache is behind the latest actual trading day (or market is live)
-        needs_forward = (last_cached.date() < expected_latest_dt) or is_market_live_now()
-        if needs_forward:
-            delta_start = last_cached.to_pydatetime().replace(tzinfo=None) - timedelta(days=1)
-            df_newer = _api_fetch_daily_range(security_id, access_token, delta_start, req_to_dt)
-            api_called = True
-            if df_newer is not None and not df_newer.empty:
-                pieces.append(df_newer)
-
-        if len(pieces) > 1:
-            merged = pd.concat(pieces)
-            merged = merged[~merged.index.duplicated(keep='last')].sort_index()
-            _save_cached_df(merged, cache_path)
-            cached_df = merged
-
-    sliced = cached_df[(cached_df.index >= req_from_ts) & (cached_df.index <= req_to_ts)]
-    return sliced, api_called
 
 def _api_fetch_intraday_chunks(security_id, access_token, from_dt, to_dt, interval="25"):
-    url = "https://api.dhan.co/v2/charts/intraday"
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "access-token": access_token.strip()
-    }
-    all_chunks = []
+    """Returns DataFrame (possibly empty) or None if ANY chunk request failed (avoids silent gaps)."""
+    headers = {"Content-Type": "application/json", "Accept": "application/json",
+               "access-token": access_token.strip()}
+    chunks = []
     curr_end = to_dt
     while curr_end > from_dt:
         curr_start = max(from_dt, curr_end - timedelta(days=85))
         payload = {
-            "securityId": str(security_id),
-            "exchangeSegment": "NSE_EQ",
-            "instrument": "EQUITY",
-            "interval": str(interval),
-            "oi": False,
+            "securityId": str(security_id), "exchangeSegment": "NSE_EQ", "instrument": "EQUITY",
+            "interval": str(interval), "oi": False,
             "fromDate": curr_start.strftime("%Y-%m-%d 09:15:00"),
             "toDate": curr_end.strftime("%Y-%m-%d 15:30:00")
         }
+        j = _post_json("https://api.dhan.co/v2/charts/intraday", headers, payload)
+        if j is None:
+            return None
         try:
-            res = requests.post(url, json=payload, headers=headers, timeout=12)
-            if res.status_code == 200:
-                j = res.json()
-                if j.get("timestamp"):
-                    df_c = pd.DataFrame({
-                        "Open": j["open"],
-                        "High": j["high"],
-                        "Low": j["low"],
-                        "Close": j["close"],
-                        "Volume": j.get("volume", [0]*len(j["timestamp"]))
-                    })
-                    df_c.index = pd.to_datetime(j["timestamp"], unit="s", utc=True).tz_convert("Asia/Kolkata")
-                    all_chunks.append(df_c)
+            df_c = _df_from_payload(j)
         except Exception:
-            pass
+            return None
+        if not df_c.empty:
+            chunks.append(df_c)
         curr_end = curr_start - timedelta(days=1)
 
-    if not all_chunks:
-        return None
-
-    df_raw = pd.concat(all_chunks).sort_index()
+    if not chunks:
+        return pd.DataFrame()
+    df_raw = pd.concat(chunks).sort_index()
     df_raw = df_raw[~df_raw.index.duplicated(keep='last')]
     return df_raw.between_time("09:15", "15:29")
 
-def fetch_dhan_intraday_incremental(security_id, access_token, req_from_dt, req_to_dt, interval="25", force_refresh=False):
+
+def _incremental_fetch(kind, sid, req_from_dt, req_to_dt, fetch_range, force_refresh=False):
     """
-    Smart Delta-Sync for 25-minute and 5-minute intraday bars.
-    Zero API calls if cached bars already reach the latest completed trading session.
+    Delta-sync with sync markers so we never re-hit the API for:
+      - stocks with no new data on weekends / holidays / suspended stocks
+      - IPO'd stocks whose history is shorter than the requested lookback
+    A completed trading day is re-pulled exactly once after market close (fixes stale mid-day partial candles).
     """
-    folder = INTRA25_CACHE_DIR if str(interval) == "25" else INTRA5_CACHE_DIR
-    cache_path = os.path.join(folder, f"{security_id}.pkl")
-    cached_df = None if force_refresh else _load_cached_df(cache_path)
+    cache_path = os.path.join(_KIND_DIR[kind], f"{sid}.pkl")
+    cached = None if force_refresh else _load_cached_df(cache_path)
     api_called = False
 
-    req_from_ts = pd.Timestamp(req_from_dt.date()).tz_localize("Asia/Kolkata")
-    req_to_ts = pd.Timestamp(req_to_dt.date()).tz_localize("Asia/Kolkata") + pd.Timedelta(hours=23, minutes=59)
-    expected_latest_dt = min(req_to_dt.date(), get_expected_latest_market_date())
+    req_from_ts = pd.Timestamp(req_from_dt.date()).tz_localize(IST)
+    req_to_ts = pd.Timestamp(req_to_dt.date()).tz_localize(IST) + pd.Timedelta(hours=23, minutes=59)
+    expected = min(req_to_dt.date(), get_expected_latest_market_date())
+    fwd_key, back_key = f"fwd:{kind}:{sid}", f"back:{kind}:{sid}"
+    live = is_market_live_now()
 
-    if cached_df is None or cached_df.empty:
-        df_new = _api_fetch_intraday_chunks(security_id, access_token, req_from_dt, req_to_dt, interval=interval)
+    if cached is None:
+        df_new = fetch_range(req_from_dt, req_to_dt)
         api_called = True
-        if df_new is not None and not df_new.empty:
-            _save_cached_df(df_new, cache_path)
-            cached_df = df_new
-        else:
+        if df_new is None or df_new.empty:
             return None, api_called
+        _save_cached_df(df_new, cache_path)
+        cached = df_new.sort_index()
+        sync_set(back_key, req_from_dt.date().isoformat())
+        if not live:
+            sync_set(fwd_key, expected.isoformat())
     else:
-        pieces = [cached_df]
-        first_cached = cached_df.index[0]
-        last_cached = cached_df.index[-1]
+        pieces = [cached]
+        first_cached, last_cached = cached.index[0], cached.index[-1]
 
-        # 1. Backfill older intraday data if requested window extends earlier than cache
-        if req_from_ts < (first_cached - pd.Timedelta(days=4)):
-            df_older = _api_fetch_intraday_chunks(security_id, access_token, req_from_dt, first_cached.to_pydatetime().replace(tzinfo=None), interval=interval)
+        tried = sync_get(back_key)
+        if req_from_ts < (first_cached - pd.Timedelta(days=4)) and (tried is None or req_from_dt.date().isoformat() < tried):
+            df_older = fetch_range(req_from_dt, first_cached.to_pydatetime().replace(tzinfo=None))
             api_called = True
-            if df_older is not None and not df_older.empty:
-                pieces.append(df_older)
+            if df_older is not None:
+                sync_set(back_key, req_from_dt.date().isoformat())
+                if not df_older.empty:
+                    pieces.append(df_older)
 
-        # 2. Forward-fill only if cache is behind latest trading day OR market is currently live
-        needs_forward = (last_cached.date() < expected_latest_dt) or is_market_live_now()
-        if needs_forward:
-            delta_from = last_cached.to_pydatetime().replace(tzinfo=None) - timedelta(hours=2)
-            df_newer = _api_fetch_intraday_chunks(security_id, access_token, delta_from, req_to_dt, interval=interval)
+        if live or sync_get(fwd_key) != expected.isoformat():
+            back = timedelta(days=1) if kind == "daily" else timedelta(hours=2)
+            delta_start = last_cached.to_pydatetime().replace(tzinfo=None) - back
+            df_newer = fetch_range(delta_start, req_to_dt)
             api_called = True
-            if df_newer is not None and not df_newer.empty:
-                pieces.append(df_newer)
+            if df_newer is not None:
+                if not live:
+                    sync_set(fwd_key, expected.isoformat())
+                if not df_newer.empty:
+                    pieces.append(df_newer)
 
         if len(pieces) > 1:
             merged = pd.concat(pieces)
             merged = merged[~merged.index.duplicated(keep='last')].sort_index()
             _save_cached_df(merged, cache_path)
-            cached_df = merged
+            cached = merged
 
-    sliced = cached_df[(cached_df.index >= req_from_ts) & (cached_df.index <= req_to_ts)]
-    return sliced, api_called
+    return cached.loc[req_from_ts:req_to_ts], api_called
+
+
+def fetch_dhan_daily_incremental(security_id, access_token, req_from_dt, req_to_dt, force_refresh=False):
+    return _incremental_fetch(
+        "daily", security_id, req_from_dt, req_to_dt,
+        lambda a, b: _api_fetch_daily_range(security_id, access_token, a, b), force_refresh)
+
+
+def fetch_dhan_intraday_incremental(security_id, access_token, req_from_dt, req_to_dt, interval="25", force_refresh=False):
+    kind = "i25" if str(interval) == "25" else "i5"
+    return _incremental_fetch(
+        kind, security_id, req_from_dt, req_to_dt,
+        lambda a, b: _api_fetch_intraday_chunks(security_id, access_token, a, b, interval=interval), force_refresh)
+
 
 def fetch_dhan_125m_incremental(security_id, access_token, req_from_dt, req_to_dt, force_refresh=False):
     df_25, api_called = fetch_dhan_intraday_incremental(
@@ -426,18 +485,14 @@ def fetch_dhan_125m_incremental(security_id, access_token, req_from_dt, req_to_d
     )
     if df_25 is None or df_25.empty:
         return None, api_called
-
     df_125 = df_25.resample("125min", origin="start_day", offset="9h15min").agg({
-        "Open": "first",
-        "High": "max",
-        "Low": "min",
-        "Close": "last",
-        "Volume": "sum"
+        "Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"
     }).dropna(subset=["Open", "Close"])
     return df_125, api_called
 
+
 # -------------------------------------------------------------
-# 3. PATTERN DETECTION (Shared by Live & Backtester)
+# 3. PATTERN DETECTION (vectorised with numpy; identical rules to the original)
 # -------------------------------------------------------------
 def extract_all_valid_dz_patterns(df, min_price=60.0, base_ratio_max=0.40,
                                   leg_ratio_min=0.65, bo_pct=0.01, min_move_pct=7.0,
@@ -445,67 +500,59 @@ def extract_all_valid_dz_patterns(df, min_price=60.0, base_ratio_max=0.40,
     if df is None or len(df) < 5:
         return []
 
-    df = df.copy()
-    df['Range'] = df['High'] - df['Low']
-    df['Body'] = (df['Close'] - df['Open']).abs()
-    df['Range'] = df['Range'].replace(0, np.nan)
-    df['Body_Ratio'] = df['Body'] / df['Range']
-    df['Prev_Close'] = df['Close'].shift(1)
-
-    df['isLegIn'] = df['Body_Ratio'] > leg_ratio_min
-    df['isBase'] = df['Body_Ratio'] < base_ratio_max
-    df['isBullish'] = df['Close'] > df['Open']
-
-    df['isStandardLegOut'] = df['isBullish'] & (df['Body_Ratio'] > leg_ratio_min)
-    df['isGapUpLegOut'] = (
-        df['isBullish'] &
-        df['Prev_Close'].notna() &
-        (df['Open'] >= df['Prev_Close'] * (1.0 + gap_up_pct))
-    )
-    df['isLegOut'] = df['isStandardLegOut'] | df['isGapUpLegOut']
-
+    o = df['Open'].to_numpy(dtype=float)
+    h = df['High'].to_numpy(dtype=float)
+    l = df['Low'].to_numpy(dtype=float)
+    c = df['Close'].to_numpy(dtype=float)
     n = len(df)
-    patterns = []
+
+    rng = h - l
+    rng = np.where(rng == 0, np.nan, rng)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        ratio = np.abs(c - o) / rng
+        prev_close = np.empty(n)
+        prev_close[0] = np.nan
+        prev_close[1:] = c[:-1]
+        is_leg_in = ratio > leg_ratio_min
+        is_base = ratio < base_ratio_max
+        is_bull = c > o
+        std_lo = is_bull & (ratio > leg_ratio_min)
+        gap_lo = is_bull & ~np.isnan(prev_close) & (o >= prev_close * (1.0 + gap_up_pct))
+    is_lo = std_lo | gap_lo
+
+    one = np.zeros(n, dtype=bool)
+    two = np.zeros(n, dtype=bool)
+    one[3:] = is_lo[3:] & is_base[2:n - 1] & is_leg_in[1:n - 2]
+    if n > 4:
+        two[4:] = is_lo[4:] & is_base[3:n - 1] & is_base[2:n - 2] & is_leg_in[1:n - 3]
+
     date_fmt = '%Y-%m-%d %H:%M' if is_intraday else '%Y-%m-%d'
+    patterns = []
 
-    for i in range(3, n):
-        if not df['isLegOut'].iloc[i]:
-            continue
+    for i in np.flatnonzero(one | two):
+        i = int(i)
+        base_close = c[i - 1]
+        is_gap_first = bool(gap_lo[i])
 
-        is_1base = df['isBase'].iloc[i-1] and df['isLegIn'].iloc[i-2]
-        is_2base = False
-        if i >= 4:
-            is_2base = df['isBase'].iloc[i-1] and df['isBase'].iloc[i-2] and df['isLegIn'].iloc[i-3]
-
-        if not (is_1base or is_2base):
-            continue
-
-        first_legout_range = df['Range'].iloc[i]
-        first_legout_close = df['Close'].iloc[i]
-        base_close = df['Close'].iloc[i-1]
-        is_gap_first = df['isGapUpLegOut'].iloc[i]
-
-        if is_1base:
-            legin_range = df['Range'].iloc[i-2]
-            base_high = df['High'].iloc[i-1]
-            proximal = max(df['Open'].iloc[i-1], df['Close'].iloc[i-1])
-            distal = df['Low'].iloc[i-1]
-            base_date_str = df.index[i-1].strftime(date_fmt)
+        if one[i]:
+            legin_range = rng[i - 2]
+            base_high = h[i - 1]
+            proximal = max(o[i - 1], c[i - 1])
+            distal = l[i - 1]
+            two_base = False
         else:
-            legin_range = df['Range'].iloc[i-3]
-            base_high = max(df['High'].iloc[i-1], df['High'].iloc[i-2])
-            proximal = max(df['Open'].iloc[i-1], df['Close'].iloc[i-1], df['Open'].iloc[i-2], df['Close'].iloc[i-2])
-            distal = min(df['Low'].iloc[i-1], df['Low'].iloc[i-2])
-            base_date_str = f"{df.index[i-2].strftime(date_fmt)} to {df.index[i-1].strftime(date_fmt)}"
+            legin_range = rng[i - 3]
+            base_high = max(h[i - 1], h[i - 2])
+            proximal = max(o[i - 1], c[i - 1], o[i - 2], c[i - 2])
+            distal = min(l[i - 1], l[i - 2])
+            two_base = True
 
         effective_legout_range = (
-            max(df['High'].iloc[i], base_close) - min(df['Low'].iloc[i], base_close)
-            if is_gap_first else first_legout_range
+            max(h[i], base_close) - min(l[i], base_close) if is_gap_first else rng[i]
         )
         if legin_range < 0.5 * effective_legout_range:
             continue
-
-        if first_legout_close < (base_high * (1.0 + bo_pct)):
+        if c[i] < (base_high * (1.0 + bo_pct)):
             continue
 
         curr = i
@@ -514,13 +561,13 @@ def extract_all_valid_dz_patterns(df, min_price=60.0, base_ratio_max=0.40,
         gap_used = is_gap_first
 
         while curr + 1 < n:
-            if df['isLegOut'].iloc[curr + 1]:
-                if df['isGapUpLegOut'].iloc[curr + 1]:
+            if is_lo[curr + 1]:
+                if gap_lo[curr + 1]:
                     gap_used = True
                 curr += 1
                 total_legouts += 1
-            elif allow_pause and not pause_used and df['isBase'].iloc[curr + 1] and (curr + 2 < n) and df['isLegOut'].iloc[curr + 2]:
-                if df['isGapUpLegOut'].iloc[curr + 2]:
+            elif allow_pause and not pause_used and is_base[curr + 1] and (curr + 2 < n) and is_lo[curr + 2]:
+                if gap_lo[curr + 2]:
                     gap_used = True
                 curr += 2
                 total_legouts += 1
@@ -528,13 +575,9 @@ def extract_all_valid_dz_patterns(df, min_price=60.0, base_ratio_max=0.40,
             else:
                 break
 
-        last_legout_idx = curr
-        move_end_price = df['Close'].iloc[last_legout_idx]
-        pct_move = ((move_end_price - base_close) / base_close) * 100.0
-
+        pct_move = ((c[curr] - base_close) / base_close) * 100.0
         if pct_move < min_move_pct:
             continue
-
         if proximal <= min_price:
             continue
 
@@ -545,10 +588,15 @@ def extract_all_valid_dz_patterns(df, min_price=60.0, base_ratio_max=0.40,
             tags.append("gap-up")
         legout_label = f"{total_legouts} ({', '.join(tags)})" if tags else str(total_legouts)
 
+        if two_base:
+            base_date_str = f"{df.index[i - 2].strftime(date_fmt)} to {df.index[i - 1].strftime(date_fmt)}"
+        else:
+            base_date_str = df.index[i - 1].strftime(date_fmt)
+
         patterns.append({
             "first_legout_idx": i,
-            "last_legout_idx": last_legout_idx,
-            "legout_end_ts": df.index[last_legout_idx],
+            "last_legout_idx": curr,
+            "legout_end_ts": df.index[curr],
             "first_legout_ts": df.index[i],
             "base_date": base_date_str,
             "proximal": float(proximal),
@@ -558,6 +606,7 @@ def extract_all_valid_dz_patterns(df, min_price=60.0, base_ratio_max=0.40,
         })
 
     return patterns
+
 
 def detect_live_demand_zones(df, symbol, cmp, min_price=60.0, base_ratio_max=0.40,
                              leg_ratio_min=0.65, bo_pct=0.01, min_move_pct=7.0,
@@ -570,35 +619,24 @@ def detect_live_demand_zones(df, symbol, cmp, min_price=60.0, base_ratio_max=0.4
         df, min_price, base_ratio_max, leg_ratio_min, bo_pct,
         min_move_pct, gap_up_pct, allow_pause, is_intraday
     )
+    if not patterns:
+        return []
 
+    lows = df['Low'].to_numpy(dtype=float)
+    closes = df['Close'].to_numpy(dtype=float)
     surviving = []
-    n = len(df)
 
     for p in patterns:
         i = p["first_legout_idx"]
-        proximal = p["proximal"]
-        distal = p["distal"]
+        proximal, distal = p["proximal"], p["distal"]
         tripwire = proximal * (1.0 + buffer_pct)
 
-        invalidated = False
-        tested = False
-
-        if i + 1 < n:
-            sub = df.iloc[i + 1:]
-            if (sub['Close'] < distal).any():
-                invalidated = True
-            elif (sub['Low'] <= tripwire).any():
-                tested = True
-
-        if cmp < distal:
-            invalidated = True
-        elif cmp <= tripwire:
-            tested = True
-
-        if invalidated or tested:
+        if i + 1 < len(df):
+            if (closes[i + 1:] < distal).any() or (lows[i + 1:] <= tripwire).any():
+                continue
+        if cmp < distal or cmp <= tripwire:
             continue
 
-        req_fall_pct = ((cmp - proximal) / cmp) * 100.0
         surviving.append({
             "Gfinance ticket": f"NSE:{symbol}",
             "CMP": round(cmp, 2),
@@ -607,15 +645,38 @@ def detect_live_demand_zones(df, symbol, cmp, min_price=60.0, base_ratio_max=0.4
             "Distal": round(distal, 2),
             "Legout candles": p["legout_candles"],
             "Legout % move": f"{p['pct_move']}%",
-            "Required fall %": round(req_fall_pct, 2)
+            "Required fall %": round(((cmp - proximal) / cmp) * 100.0, 2)
         })
 
     surviving.sort(key=lambda x: x["Required fall %"])
     return surviving[:2]
 
+
 # -------------------------------------------------------------
-# 4. CHRONOLOGICAL INTRADAY-AWARE BACKTESTER ENGINE (CACHED)
+# 4. CHRONOLOGICAL BACKTESTER (numpy scans instead of per-row iterrows)
 # -------------------------------------------------------------
+def _first_true(mask, start=0):
+    if start < 0 or start >= len(mask):
+        return -1
+    k = int(mask[start:].argmax())
+    return start + k if mask[start + k] else -1
+
+
+def _scan_exit(lows, highs, sl, tp, s, e, skip_first_tp=False):
+    """First bar in [s, e) hitting SL (checked first on a tie) or TP. Returns ('SL'|'TP'|None, index)."""
+    if s >= e:
+        return None, -1
+    hit_sl = lows[s:e] <= sl
+    hit_tp = highs[s:e] >= tp
+    if skip_first_tp:
+        hit_tp[0] = False
+    both = hit_sl | hit_tp
+    if not both.any():
+        return None, -1
+    k = int(both.argmax())
+    return ("SL" if hit_sl[k] else "TP"), s + k
+
+
 def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
                                   entry_start_dt, entry_end_dt,
                                   risk_per_trade, exit_strategy_choice,
@@ -636,9 +697,7 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
         df_tf, called_tf = fetch_dhan_125m_incremental(sid, access_token, hist_start, now_dt)
         is_intra = True
 
-    if called_tf:
-        any_api_call = True
-
+    any_api_call = any_api_call or bool(called_tf)
     if df_tf is None or len(df_tf) < 5:
         return [], any_api_call
 
@@ -646,160 +705,120 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
         df_tf, min_price, base_ratio_max, leg_ratio_min, bo_pct,
         min_move_pct, gap_up_pct, allow_pause, is_intraday=is_intra
     )
+    if not patterns:
+        return [], any_api_call
 
-    trades_found = []
     n = len(df_tf)
-    df_5m_cache = None
+    tf_h = df_tf['High'].to_numpy(dtype=float)
+    tf_l = df_tf['Low'].to_numpy(dtype=float)
+    tf_c = df_tf['Close'].to_numpy(dtype=float)
+    tf_idx = df_tf.index
+    tf_day = tf_idx.normalize().asi8
+    fmt_tf = "%Y-%m-%d %H:%M" if is_intra else "%Y-%m-%d"
+    last_close = float(tf_c[-1])
+
+    m5_loaded = False
+    has5 = False
+    l5 = h5 = c5 = idx5 = day5 = None
+    trades_found = []
 
     for p in patterns:
         i = p["first_legout_idx"]
         if i + 1 >= n:
             continue
 
-        proximal = p["proximal"]
-        distal = p["distal"]
+        proximal, distal = p["proximal"], p["distal"]
         sl_price = distal * 0.99  # SL is 1% below Distal line
         risk_per_share = proximal - sl_price
         if risk_per_share <= 0:
             continue
-
         target_price = proximal + (rr_ratio * risk_per_share)
         tripwire = proximal * (1.0 + buffer_pct)
 
-        sub_tf = df_tf.iloc[i + 1:]
-        trigger_bar_ts = None
-        destroyed_before_touch = False
-
-        for ts, row in sub_tf.iterrows():
-            if row['Low'] <= tripwire:
-                trigger_bar_ts = ts
-                break
-            if row['Close'] < distal:
-                destroyed_before_touch = True
-                break
-
-        if destroyed_before_touch or trigger_bar_ts is None:
+        t = _first_true(tf_l <= tripwire, i + 1)
+        if t < 0:
             continue
+        d = _first_true(tf_c < distal, i + 1)
+        if 0 <= d < t:
+            continue  # zone destroyed before it was ever touched
 
+        trigger_bar_ts = tf_idx[t]
         trigger_date_only = trigger_bar_ts.date()
         if not (entry_start_dt.date() <= trigger_date_only <= entry_end_dt.date()):
             continue
 
-        # Incremental 5-min fetch ONLY for stocks that actually triggered inside the selected entry dates
-        if df_5m_cache is None:
+        # 5-min data is fetched lazily, and only for stocks that actually triggered in the window
+        if not m5_loaded:
             fetch_from = datetime.combine(entry_start_dt.date() - timedelta(days=2), datetime.min.time())
-            df_5m_cache, called_5m = fetch_dhan_intraday_incremental(sid, access_token, fetch_from, now_dt, interval="5")
-            if called_5m:
-                any_api_call = True
+            df5, called_5m = fetch_dhan_intraday_incremental(sid, access_token, fetch_from, now_dt, interval="5")
+            any_api_call = any_api_call or bool(called_5m)
+            m5_loaded = True
+            if df5 is not None and not df5.empty:
+                has5 = True
+                l5 = df5['Low'].to_numpy(dtype=float)
+                h5 = df5['High'].to_numpy(dtype=float)
+                c5 = df5['Close'].to_numpy(dtype=float)
+                idx5 = df5.index
+                day5 = idx5.normalize().asi8
 
         exact_entry_ts = trigger_bar_ts
         outcome = "Open (Active)"
         exit_ts_str = "-"
-        exit_price = float(df_tf['Close'].iloc[-1])
+        exit_price = last_close
 
-        earliest_possible_ts = trigger_bar_ts if is_intra else pd.Timestamp(trigger_date_only).tz_localize("Asia/Kolkata")
+        if has5:
+            earliest = trigger_bar_ts if is_intra else pd.Timestamp(trigger_date_only).tz_localize(IST)
+            s5 = int(idx5.searchsorted(earliest, side="left"))
+            e = _first_true(l5 <= tripwire, s5)
 
-        if df_5m_cache is not None and not df_5m_cache.empty:
-            post_trigger_5m = df_5m_cache[df_5m_cache.index >= earliest_possible_ts]
-            
-            entry_5m_idx = None
-            for idx_5m, (ts_5m, r_5m) in enumerate(post_trigger_5m.iterrows()):
-                if r_5m['Low'] <= tripwire:
-                    entry_5m_idx = idx_5m
-                    exact_entry_ts = ts_5m
-                    break
-
-            if entry_5m_idx is not None:
-                entry_day_date = exact_entry_ts.date()
-                entry_candle = post_trigger_5m.iloc[entry_5m_idx]
-
-                if entry_candle['Low'] <= sl_price:
+            if e >= 0:
+                exact_entry_ts = idx5[e]
+                if l5[e] <= sl_price:
                     outcome = "Unsuccessful (SL Hit)"
                     exit_ts_str = exact_entry_ts.strftime("%Y-%m-%d %H:%M")
                     exit_price = sl_price
-                else:
-                    if is_eod_exit:
-                        same_day_subsequent_5m = post_trigger_5m.iloc[entry_5m_idx + 1:]
-                        same_day_subsequent_5m = same_day_subsequent_5m[same_day_subsequent_5m.index.date == entry_day_date]
-
-                        hit_during_day = False
-                        for ts_after, r_after in same_day_subsequent_5m.iterrows():
-                            if r_after['Low'] <= sl_price:
-                                outcome = "Unsuccessful (SL Hit)"
-                                exit_ts_str = ts_after.strftime("%Y-%m-%d %H:%M")
-                                exit_price = sl_price
-                                hit_during_day = True
-                                break
-                            if r_after['High'] >= target_price:
-                                outcome = "Successful (1:2 Target)"
-                                exit_ts_str = ts_after.strftime("%Y-%m-%d %H:%M")
-                                exit_price = target_price
-                                hit_during_day = True
-                                break
-
-                        if not hit_during_day:
-                            same_day_all_5m = df_5m_cache[df_5m_cache.index.date == entry_day_date]
-                            if not same_day_all_5m.empty:
-                                last_bar_ts = same_day_all_5m.index[-1]
-                                exit_price = float(same_day_all_5m['Close'].iloc[-1])
-                                exit_ts_str = last_bar_ts.strftime("%Y-%m-%d %H:%M")
-                            else:
-                                exit_price = float(entry_candle['Close'])
-                                exit_ts_str = exact_entry_ts.strftime("%Y-%m-%d %H:%M")
-
-                            if exit_price > proximal:
-                                outcome = "Successful (EOD Close Profit)"
-                            elif exit_price < proximal:
-                                outcome = "Unsuccessful (EOD Close Loss)"
-                            else:
-                                outcome = "Breakeven (EOD Close)"
+                elif is_eod_exit:
+                    day_end = int(np.searchsorted(day5, day5[e], side="right"))
+                    kind, k = _scan_exit(l5, h5, sl_price, target_price, e + 1, day_end)
+                    if kind == "SL":
+                        outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
+                        exit_ts_str = idx5[k].strftime("%Y-%m-%d %H:%M")
+                    elif kind == "TP":
+                        outcome, exit_price = "Successful (1:2 Target)", target_price
+                        exit_ts_str = idx5[k].strftime("%Y-%m-%d %H:%M")
                     else:
-                        subsequent_5m = post_trigger_5m.iloc[entry_5m_idx + 1:]
-                        for ts_after, r_after in subsequent_5m.iterrows():
-                            if r_after['Low'] <= sl_price:
-                                outcome = "Unsuccessful (SL Hit)"
-                                exit_ts_str = ts_after.strftime("%Y-%m-%d %H:%M")
-                                exit_price = sl_price
-                                break
-                            if r_after['High'] >= target_price:
-                                outcome = f"Successful (1:{rr_ratio} Target)"
-                                exit_ts_str = ts_after.strftime("%Y-%m-%d %H:%M")
-                                exit_price = target_price
-                                break
+                        last_i = day_end - 1
+                        exit_price = float(c5[last_i])
+                        exit_ts_str = idx5[last_i].strftime("%Y-%m-%d %H:%M")
+                        if exit_price > proximal:
+                            outcome = "Successful (EOD Close Profit)"
+                        elif exit_price < proximal:
+                            outcome = "Unsuccessful (EOD Close Loss)"
+                        else:
+                            outcome = "Breakeven (EOD Close)"
+                else:
+                    kind, k = _scan_exit(l5, h5, sl_price, target_price, e + 1, len(l5))
+                    if kind == "SL":
+                        outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
+                        exit_ts_str = idx5[k].strftime("%Y-%m-%d %H:%M")
+                    elif kind == "TP":
+                        outcome, exit_price = f"Successful (1:{rr_ratio} Target)", target_price
+                        exit_ts_str = idx5[k].strftime("%Y-%m-%d %H:%M")
         else:
-            post_tf = sub_tf[sub_tf.index >= trigger_bar_ts]
-            if is_eod_exit:
-                same_day_tf = post_tf[post_tf.index.date == trigger_date_only]
-                hit_day = False
-                for idx_t, (ts_t, r_t) in enumerate(same_day_tf.iterrows()):
-                    if r_t['Low'] <= sl_price:
-                        outcome = "Unsuccessful (SL Hit)"
-                        exit_ts_str = ts_t.strftime("%Y-%m-%d %H:%M" if is_intra else "%Y-%m-%d")
-                        exit_price = sl_price
-                        hit_day = True
-                        break
-                    if idx_t > 0 and r_t['High'] >= target_price:
-                        outcome = "Successful (1:2 Target)"
-                        exit_ts_str = ts_t.strftime("%Y-%m-%d %H:%M" if is_intra else "%Y-%m-%d")
-                        exit_price = target_price
-                        hit_day = True
-                        break
-                if not hit_day and not same_day_tf.empty:
-                    exit_price = float(same_day_tf['Close'].iloc[-1])
-                    exit_ts_str = same_day_tf.index[-1].strftime("%Y-%m-%d %H:%M" if is_intra else "%Y-%m-%d")
-                    outcome = "Successful (EOD Close Profit)" if exit_price > proximal else "Unsuccessful (EOD Close Loss)"
-            else:
-                for idx_t, (ts_t, r_t) in enumerate(post_tf.iterrows()):
-                    if r_t['Low'] <= sl_price:
-                        outcome = "Unsuccessful (SL Hit)"
-                        exit_ts_str = ts_t.strftime("%Y-%m-%d %H:%M" if is_intra else "%Y-%m-%d")
-                        exit_price = sl_price
-                        break
-                    if idx_t > 0 and r_t['High'] >= target_price:
-                        outcome = f"Successful (1:{rr_ratio} Target)"
-                        exit_ts_str = ts_t.strftime("%Y-%m-%d %H:%M" if is_intra else "%Y-%m-%d")
-                        exit_price = target_price
-                        break
+            # no 5-min data at all: fall back to the scan timeframe's own bars
+            end_i = int(np.searchsorted(tf_day, tf_day[t], side="right")) if is_eod_exit else n
+            kind, k = _scan_exit(tf_l, tf_h, sl_price, target_price, t, end_i, skip_first_tp=True)
+            if kind == "SL":
+                outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
+                exit_ts_str = tf_idx[k].strftime(fmt_tf)
+            elif kind == "TP":
+                outcome = "Successful (1:2 Target)" if is_eod_exit else f"Successful (1:{rr_ratio} Target)"
+                exit_price = target_price
+                exit_ts_str = tf_idx[k].strftime(fmt_tf)
+            elif is_eod_exit and end_i > t:
+                exit_price = float(tf_c[end_i - 1])
+                exit_ts_str = tf_idx[end_i - 1].strftime(fmt_tf)
+                outcome = "Successful (EOD Close Profit)" if exit_price > proximal else "Unsuccessful (EOD Close Loss)"
 
         qty = max(1, int(risk_per_trade / risk_per_share))
         pnl = qty * (exit_price - proximal)
@@ -823,12 +842,39 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
 
     return trades_found, any_api_call
 
+
 # -------------------------------------------------------------
-# 5. SIDEBAR: DHAN CREDENTIALS, CACHE BACKUP & RULES
+# PARALLEL RUNNER (workers never touch st.*; the main thread updates the UI)
+# -------------------------------------------------------------
+def run_pool(items, work, on_progress):
+    ex = ThreadPoolExecutor(max_workers=WORKERS)
+    out = []
+    try:
+        futs = [ex.submit(work, it) for it in items]
+        for n, f in enumerate(as_completed(futs), 1):
+            res = f.result()
+            out.append(res)
+            on_progress(n, res)
+    finally:
+        # if Streamlit interrupts this run (user clicked something), don't block waiting for queued work
+        ex.shutdown(wait=False, cancel_futures=True)
+        sync_save()
+    return out
+
+
+def eligible_by_price(scan_universe, ltp_map, min_price):
+    return [(sym, sid) for sym, sid in scan_universe if (sid not in ltp_map) or (ltp_map[sid] > min_price)]
+
+
+# -------------------------------------------------------------
+# 5. SIDEBAR
 # -------------------------------------------------------------
 st.sidebar.title("🔐 DhanHQ API Credentials")
 dhan_client_id = st.sidebar.text_input("Dhan Client ID", type="password")
 dhan_access_token = st.sidebar.text_input("Dhan Access Token", type="password")
+api_rps = st.sidebar.slider("API speed (requests/sec)", 1, 5, 4,
+                            help="Lower this if you see many rate-limit retries after a run.")
+LIMITER.set_rate(api_rps)
 
 st.sidebar.markdown("---")
 st.sidebar.title("💾 Incremental Data Cache")
@@ -838,16 +884,19 @@ st.sidebar.caption(
     f"Latest expected trading day: `{get_expected_latest_market_date()}`."
 )
 
-# Backup / Restore Cache for Streamlit Cloud persistence across reboots
+# Backup is built ONLY when asked (building it reads + gzips the whole cache; doing that on every rerun froze the app)
 if d_cnt > 0 or i25_cnt > 0 or i5_cnt > 0:
-    st.sidebar.download_button(
-        "📦 Backup Cache File (.gz)",
-        data=export_cache_bundle_bytes(),
-        file_name=f"dhan_dz_cache_{get_expected_latest_market_date()}.pkl.gz",
-        mime="application/gzip",
-        use_container_width=True,
-        help="Save your downloaded historical database to disk so you can restore it instantly if Streamlit Cloud reboots."
-    )
+    if st.sidebar.button("📦 Prepare Cache Backup", use_container_width=True):
+        with st.spinner("Compressing cache..."):
+            st.session_state["cache_bundle"] = export_cache_bundle_bytes()
+    if st.session_state.get("cache_bundle"):
+        st.sidebar.download_button(
+            "⬇️ Download Cache Backup (.gz)",
+            data=st.session_state["cache_bundle"],
+            file_name=f"dhan_dz_cache_{get_expected_latest_market_date()}.pkl.gz",
+            mime="application/gzip",
+            use_container_width=True
+        )
 
 uploaded_cache = st.sidebar.file_uploader("Restore Cache Backup (.gz)", type=["gz"], label_visibility="collapsed")
 if uploaded_cache is not None:
@@ -859,8 +908,10 @@ if uploaded_cache is not None:
 if st.sidebar.button("🗑️ Clear Local Data Cache", use_container_width=True):
     import shutil
     shutil.rmtree(CACHE_ROOT, ignore_errors=True)
-    for d in [DAILY_CACHE_DIR, INTRA25_CACHE_DIR, INTRA5_CACHE_DIR]:
+    for d in _KIND_DIR.values():
         os.makedirs(d, exist_ok=True)
+    SYNC["data"].clear()
+    st.session_state.pop("cache_bundle", None)
     st.sidebar.success("Cache cleared!")
     st.rerun()
 
@@ -873,17 +924,13 @@ UNIVERSE_OPTIONS = [
     "All Nifty Stocks (Incl. Outside Nifty 500, CMP > ₹100)"
 ]
 selected_universe = st.sidebar.selectbox(
-    "Select Stock Universe",
-    UNIVERSE_OPTIONS,
-    index=1,
+    "Select Stock Universe", UNIVERSE_OPTIONS, index=1,
     help="Applies across Daily Scanner, 125-Min Scanner, and Backtester."
 )
 
 default_min_price = 100.0 if selected_universe.startswith("All Nifty") else 60.0
 min_cmp = st.sidebar.number_input(
-    "Minimum Stock Price (CMP > ₹)",
-    value=default_min_price,
-    step=5.0,
+    "Minimum Stock Price (CMP > ₹)", value=default_min_price, step=5.0,
     key=f"min_cmp_{selected_universe}"
 )
 
@@ -908,18 +955,74 @@ gap_up_min_pct = st.sidebar.number_input("Gap-Up Leg-Out Min Opening %", value=1
 test_buffer_pct = st.sidebar.number_input("Proximal Touch Buffer %", value=0.25, step=0.05)
 allow_pause_candle = st.sidebar.selectbox("Allow 1 Pause Base Candle", [True, False], index=0)
 
+
 # -------------------------------------------------------------
-# 6. MAIN UI: DAILY DZ | 125-MIN DZ | STRATEGY BACKTESTER
+# SHARED SCAN RUNNER
+# -------------------------------------------------------------
+def run_zone_scan(fetch_fn, is_intraday, bo_pct, move_pct, label):
+    scan_universe = mapped_stocks[:max_stocks]
+    sec_ids = [sid for _, sid in scan_universe]
+    with st.spinner("Fetching live LTP quotes from DhanHQ & filtering by CMP..."):
+        ltp_map = fetch_dhan_ltp_batch(sec_ids, dhan_client_id, dhan_access_token)
+    eligible = eligible_by_price(scan_universe, ltp_map, min_cmp)
+    total = max(1, len(eligible))
+
+    kw = dict(
+        min_price=min_cmp, base_ratio_max=base_body_pct / 100.0, leg_ratio_min=leg_body_pct / 100.0,
+        bo_pct=bo_pct / 100.0, min_move_pct=move_pct, gap_up_pct=gap_up_min_pct / 100.0,
+        buffer_pct=test_buffer_pct / 100.0, allow_pause=allow_pause_candle, is_intraday=is_intraday
+    )
+
+    def work(item):
+        sym, sid = item
+        try:
+            df, called = fetch_fn(sid)
+            zones = []
+            if df is not None and not df.empty:
+                live = ltp_map.get(sid)
+                cmp_ = live if live is not None else float(df['Close'].iloc[-1])
+                if cmp_ > min_cmp:
+                    zones = detect_live_demand_zones(df, sym, cmp_, **kw)
+            return sym, called, zones, None
+        except Exception as e:
+            return sym, False, [], f"{sym}: {e}"
+
+    progress = st.progress(0.0)
+    status = st.empty()
+    st_ = {"api": 0, "hits": [], "errs": []}
+    t0 = time.time()
+    LIMITER.retries = LIMITER.failures = 0
+
+    def on_progress(n, res):
+        sym, called, zones, err = res
+        st_["api"] += 1 if called else 0
+        st_["hits"].extend(zones)
+        if err:
+            st_["errs"].append(err)
+        if n % 5 == 0 or n == total:
+            progress.progress(min(1.0, n / total))
+            status.text(f"{label}: {n}/{total} done • {st_['api']} API downloads • {time.time() - t0:.0f}s elapsed")
+
+    run_pool(eligible, work, on_progress)
+    msg = (f"{label} complete in {time.time() - t0:.0f}s: {len(st_['hits'])} untested zones "
+           f"({st_['api']} downloaded, {len(eligible) - st_['api']} from cache).")
+    if LIMITER.retries or LIMITER.failures:
+        msg += f" Rate-limit retries: {LIMITER.retries}, failed requests: {LIMITER.failures} (lower API speed if high)."
+    status.success(msg)
+    if st_["errs"]:
+        st.warning(f"{len(st_['errs'])} stocks errored, e.g. {st_['errs'][0]}")
+    return st_["hits"]
+
+
+# -------------------------------------------------------------
+# 6. MAIN UI
 # -------------------------------------------------------------
 st.title("🎯 NSE Demand Zone Engine (Smart Delta-Cache + Backtester)")
 st.caption(f"Universe: **{selected_universe}** (CMP > ₹{min_cmp:.0f}) • Zero-Redundancy Incremental Cache • Gap-Up (≥{gap_up_min_pct}%) Rule")
 
-if "daily_results" not in st.session_state:
-    st.session_state.daily_results = pd.DataFrame()
-if "m125_results" not in st.session_state:
-    st.session_state.m125_results = pd.DataFrame()
-if "bt_results" not in st.session_state:
-    st.session_state.bt_results = pd.DataFrame()
+for key in ("daily_results", "m125_results", "bt_results"):
+    if key not in st.session_state:
+        st.session_state[key] = pd.DataFrame()
 
 tab_daily, tab_125m, tab_bt = st.tabs([
     "📅 Daily Demand Zones (1D)",
@@ -927,10 +1030,48 @@ tab_daily, tab_125m, tab_bt = st.tabs([
     "🧪 Strategy Backtester (Daily & 125m)"
 ])
 
-view_cols = [
-    "Gfinance ticket", "CMP", "Base date", "Proximal",
-    "Distal", "Legout candles", "Legout % move", "Required fall %"
-]
+view_cols = ["Gfinance ticket", "CMP", "Base date", "Proximal", "Distal",
+             "Legout candles", "Legout % move", "Required fall %"]
+
+SCAN_COLCFG = {
+    "CMP": st.column_config.NumberColumn("CMP (₹)", format="%.2f"),
+    "Proximal": st.column_config.NumberColumn("Proximal (₹)", format="%.2f"),
+    "Distal": st.column_config.NumberColumn("Distal (₹)", format="%.2f"),
+    "Required fall %": st.column_config.NumberColumn("Required fall (%)", format="%.2f"),
+}
+
+
+def sheets_tsv(df_show):
+    lines = ["\t".join(view_cols)]
+    for r_i, r in df_show.iterrows():
+        rn = r_i + 2
+        lines.append(f"{r['Gfinance ticket']}\t=GOOGLEFINANCE(A{rn}, \"price\")\t{r['Base date']}\t{r['Proximal']}\t{r['Distal']}\t{r['Legout candles']}\t{r['Legout % move']}\t=(B{rn}-D{rn})/B{rn}")
+    return "\n".join(lines)
+
+
+def render_scan_results(df_res, zone_label, within_pct, tag, csv_prefix, tsv_name):
+    df_show = df_res.sort_values(by="Required fall %", ascending=True).reset_index(drop=True)
+    m1, m2, m3 = st.columns(3)
+    m1.markdown(f'<div class="metric-box"><div class="metric-val">{len(df_show)}</div><div class="metric-lbl">{zone_label} Untested Zones</div></div>', unsafe_allow_html=True)
+    m2.markdown(f'<div class="metric-box"><div class="metric-val">{df_show.iloc[0]["Gfinance ticket"]}</div><div class="metric-lbl">Closest to Entry</div></div>', unsafe_allow_html=True)
+    m3.markdown(f'<div class="metric-box"><div class="metric-val">{len(df_show[df_show["Required fall %"] <= within_pct])}</div><div class="metric-lbl">Within {within_pct:g}% of Entry</div></div>', unsafe_allow_html=True)
+
+    st.markdown(f"### 📋 Untested {tag} Demand Zones")
+    st.dataframe(df_show[view_cols], column_config=SCAN_COLCFG, use_container_width=True, height=450, hide_index=True)
+
+    c_a, c_b = st.columns(2)
+    with c_a:
+        st.download_button(
+            f"📥 Download {zone_label} DZ CSV",
+            data=df_show[view_cols].to_csv(index=False).encode('utf-8'),
+            file_name=f"{csv_prefix}_{selected_universe.split()[0]}_{datetime.now().strftime('%Y-%m-%d')}.csv",
+            mime="text/csv", use_container_width=True)
+    with c_b:
+        st.download_button(
+            f"📋 Download Google Sheets TSV ({zone_label})",
+            data=sheets_tsv(df_show), file_name=tsv_name,
+            mime="text/tab-separated-values", use_container_width=True)
+
 
 # =============================================================
 # TAB 1: DAILY DEMAND ZONES
@@ -951,95 +1092,16 @@ with tab_daily:
         if not dhan_client_id or not dhan_access_token:
             st.error("Please enter your **Dhan Client ID** and **Dhan Access Token** in the left sidebar.")
         else:
-            scan_universe = mapped_stocks[:max_stocks]
-            sec_ids = [sid for _, sid in scan_universe]
-            with st.spinner("Fetching live LTP quotes from DhanHQ & filtering by CMP..."):
-                ltp_map = fetch_dhan_ltp_batch(sec_ids, dhan_client_id, dhan_access_token)
-
-            eligible_universe = [
-                (sym, sid) for sym, sid in scan_universe
-                if (sid not in ltp_map) or (ltp_map[sid] > min_cmp)
-            ]
-
-            progress = st.progress(0.0)
-            status = st.empty()
-            daily_hits = []
-            api_calls_made = 0
             now_dt = get_ist_now()
             from_dt = now_dt - timedelta(days=int(daily_years * 365 + 15))
-
-            for idx, (sym, sid) in enumerate(eligible_universe):
-                live_cmp = ltp_map.get(sid)
-                df_d, called = fetch_dhan_daily_incremental(sid, dhan_access_token, from_dt, now_dt)
-                if called:
-                    api_calls_made += 1
-                    status.text(f"Downloading delta [{idx+1}/{len(eligible_universe)}]: NSE:{sym} (API calls: {api_calls_made})...")
-                    time.sleep(0.08)
-                elif idx % 25 == 0:
-                    status.text(f"Reading from local cache [{idx+1}/{len(eligible_universe)}]: NSE:{sym}...")
-
-                if df_d is not None and not df_d.empty:
-                    cmp_to_use = live_cmp if live_cmp is not None else float(df_d['Close'].iloc[-1])
-                    if cmp_to_use > min_cmp:
-                        zones = detect_live_demand_zones(
-                            df_d, sym, cmp_to_use,
-                            min_price=min_cmp,
-                            base_ratio_max=base_body_pct / 100.0,
-                            leg_ratio_min=leg_body_pct / 100.0,
-                            bo_pct=daily_bo_pct / 100.0,
-                            min_move_pct=daily_move_pct,
-                            gap_up_pct=gap_up_min_pct / 100.0,
-                            buffer_pct=test_buffer_pct / 100.0,
-                            allow_pause=allow_pause_candle,
-                            is_intraday=False
-                        )
-                        daily_hits.extend(zones)
-
-                progress.progress((idx + 1) / len(eligible_universe))
-
-            status.success(f"Daily Scan Complete! Found {len(daily_hits)} untested zones ({api_calls_made} new API downloads, {len(eligible_universe) - api_calls_made} served from cache).")
-            st.session_state.daily_results = pd.DataFrame(daily_hits)
+            hits = run_zone_scan(
+                lambda sid: fetch_dhan_daily_incremental(sid, dhan_access_token, from_dt, now_dt),
+                False, daily_bo_pct, daily_move_pct, "Daily scan")
+            st.session_state.daily_results = pd.DataFrame(hits)
 
     if not st.session_state.daily_results.empty:
-        df_d_show = st.session_state.daily_results.sort_values(by="Required fall %", ascending=True).reset_index(drop=True)
-        m1, m2, m3 = st.columns(3)
-        m1.markdown(f'<div class="metric-box"><div class="metric-val">{len(df_d_show)}</div><div class="metric-lbl">Daily Untested Zones</div></div>', unsafe_allow_html=True)
-        m2.markdown(f'<div class="metric-box"><div class="metric-val">{df_d_show.iloc[0]["Gfinance ticket"]}</div><div class="metric-lbl">Closest to Entry</div></div>', unsafe_allow_html=True)
-        m3.markdown(f'<div class="metric-box"><div class="metric-val">{len(df_d_show[df_d_show["Required fall %"] <= 3.0])}</div><div class="metric-lbl">Within 3% of Entry</div></div>', unsafe_allow_html=True)
-
-        st.markdown("### 📋 Untested Daily Demand Zones")
-        st.dataframe(
-            df_d_show[view_cols].style.format({
-                "CMP": "₹{:.2f}",
-                "Proximal": "₹{:.2f}",
-                "Distal": "₹{:.2f}",
-                "Required fall %": "{:.2f}%"
-            }),
-            use_container_width=True,
-            height=450
-        )
-
-        col_d1, col_d2 = st.columns(2)
-        with col_d1:
-            st.download_button(
-                "📥 Download Daily DZ CSV",
-                data=df_d_show[view_cols].to_csv(index=False).encode('utf-8'),
-                file_name=f"Dhan_Daily_DZ_{selected_universe.split()[0]}_{datetime.now().strftime('%Y-%m-%d')}.csv",
-                mime="text/csv",
-                use_container_width=True
-            )
-        with col_d2:
-            gs_lines = ["\t".join(view_cols)]
-            for r_i, r in df_d_show.iterrows():
-                rn = r_i + 2
-                gs_lines.append(f"{r['Gfinance ticket']}\t=GOOGLEFINANCE(A{rn}, \"price\")\t{r['Base date']}\t{r['Proximal']}\t{r['Distal']}\t{r['Legout candles']}\t{r['Legout % move']}\t=(B{rn}-D{rn})/B{rn}")
-            st.download_button(
-                "📋 Download Google Sheets TSV (Daily)",
-                data="\n".join(gs_lines),
-                file_name="Dhan_Daily_DZ_GoogleSheets.tsv",
-                mime="text/tab-separated-values",
-                use_container_width=True
-            )
+        render_scan_results(st.session_state.daily_results, "Daily", 3.0, "Daily",
+                            "Dhan_Daily_DZ", "Dhan_Daily_DZ_GoogleSheets.tsv")
     else:
         st.info("Select your Stock Universe in the sidebar and click **'🚀 Scan Daily Demand Zones'**.")
 
@@ -1062,100 +1124,21 @@ with tab_125m:
         if not dhan_client_id or not dhan_access_token:
             st.error("Please enter your **Dhan Client ID** and **Dhan Access Token** in the left sidebar.")
         else:
-            scan_universe = mapped_stocks[:max_stocks]
-            sec_ids = [sid for _, sid in scan_universe]
-            with st.spinner("Fetching live LTP quotes from DhanHQ & filtering by CMP..."):
-                ltp_map = fetch_dhan_ltp_batch(sec_ids, dhan_client_id, dhan_access_token)
-
-            eligible_universe = [
-                (sym, sid) for sym, sid in scan_universe
-                if (sid not in ltp_map) or (ltp_map[sid] > min_cmp)
-            ]
-
-            progress = st.progress(0.0)
-            status = st.empty()
-            m125_hits = []
-            api_calls_made = 0
             now_dt = get_ist_now()
             from_dt = now_dt - timedelta(days=m125_days)
-
-            for idx, (sym, sid) in enumerate(eligible_universe):
-                live_cmp = ltp_map.get(sid)
-                df_125, called = fetch_dhan_125m_incremental(sid, dhan_access_token, from_dt, now_dt)
-                if called:
-                    api_calls_made += 1
-                    status.text(f"Downloading delta [{idx+1}/{len(eligible_universe)}]: NSE:{sym} (API calls: {api_calls_made})...")
-                    time.sleep(0.08)
-                elif idx % 25 == 0:
-                    status.text(f"Reading from local cache [{idx+1}/{len(eligible_universe)}]: NSE:{sym}...")
-
-                if df_125 is not None and not df_125.empty:
-                    cmp_to_use = live_cmp if live_cmp is not None else float(df_125['Close'].iloc[-1])
-                    if cmp_to_use > min_cmp:
-                        zones = detect_live_demand_zones(
-                            df_125, sym, cmp_to_use,
-                            min_price=min_cmp,
-                            base_ratio_max=base_body_pct / 100.0,
-                            leg_ratio_min=leg_body_pct / 100.0,
-                            bo_pct=m125_bo_pct / 100.0,
-                            min_move_pct=m125_move_pct,
-                            gap_up_pct=gap_up_min_pct / 100.0,
-                            buffer_pct=test_buffer_pct / 100.0,
-                            allow_pause=allow_pause_candle,
-                            is_intraday=True
-                        )
-                        m125_hits.extend(zones)
-
-                progress.progress((idx + 1) / len(eligible_universe))
-
-            status.success(f"125-Min Scan Complete! Found {len(m125_hits)} untested zones ({api_calls_made} new API downloads, {len(eligible_universe) - api_calls_made} served from cache).")
-            st.session_state.m125_results = pd.DataFrame(m125_hits)
+            hits = run_zone_scan(
+                lambda sid: fetch_dhan_125m_incremental(sid, dhan_access_token, from_dt, now_dt),
+                True, m125_bo_pct, m125_move_pct, "125m scan")
+            st.session_state.m125_results = pd.DataFrame(hits)
 
     if not st.session_state.m125_results.empty:
-        df_125_show = st.session_state.m125_results.sort_values(by="Required fall %", ascending=True).reset_index(drop=True)
-        m1, m2, m3 = st.columns(3)
-        m1.markdown(f'<div class="metric-box"><div class="metric-val">{len(df_125_show)}</div><div class="metric-lbl">125m Untested Zones</div></div>', unsafe_allow_html=True)
-        m2.markdown(f'<div class="metric-box"><div class="metric-val">{df_125_show.iloc[0]["Gfinance ticket"]}</div><div class="metric-lbl">Closest to Entry</div></div>', unsafe_allow_html=True)
-        m3.markdown(f'<div class="metric-box"><div class="metric-val">{len(df_125_show[df_125_show["Required fall %"] <= 2.0])}</div><div class="metric-lbl">Within 2% of Entry</div></div>', unsafe_allow_html=True)
-
-        st.markdown("### 📋 Untested 125-Minute Demand Zones")
-        st.dataframe(
-            df_125_show[view_cols].style.format({
-                "CMP": "₹{:.2f}",
-                "Proximal": "₹{:.2f}",
-                "Distal": "₹{:.2f}",
-                "Required fall %": "{:.2f}%"
-            }),
-            use_container_width=True,
-            height=450
-        )
-
-        col_m1, col_m2 = st.columns(2)
-        with col_m1:
-            st.download_button(
-                "📥 Download 125m DZ CSV",
-                data=df_125_show[view_cols].to_csv(index=False).encode('utf-8'),
-                file_name=f"Dhan_125m_DZ_{selected_universe.split()[0]}_{datetime.now().strftime('%Y-%m-%d')}.csv",
-                mime="text/csv",
-                use_container_width=True
-            )
-        with col_m2:
-            gs_lines = ["\t".join(view_cols)]
-            for r_i, r in df_125_show.iterrows():
-                rn = r_i + 2
-                gs_lines.append(f"{r['Gfinance ticket']}\t=GOOGLEFINANCE(A{rn}, \"price\")\t{r['Base date']}\t{r['Proximal']}\t{r['Distal']}\t{r['Legout candles']}\t{r['Legout % move']}\t=(B{rn}-D{rn})/B{rn}")
-            st.download_button(
-                "📋 Download Google Sheets TSV (125m)",
-                data="\n".join(gs_lines),
-                file_name="Dhan_125m_DZ_GoogleSheets.tsv",
-                mime="text/tab-separated-values",
-                use_container_width=True
-            )
+        render_scan_results(st.session_state.m125_results, "125m", 2.0, "125-Minute",
+                            "Dhan_125m_DZ", "Dhan_125m_DZ_GoogleSheets.tsv")
     else:
         st.info("Select your Stock Universe in the sidebar and click **'⚡ Scan 125-Min Demand Zones'**.")
 
 # =============================================================
-# TAB 3: STRATEGY BACKTESTER (ZERO-REDUNDANCY CACHE)
+# TAB 3: STRATEGY BACKTESTER
 # =============================================================
 with tab_bt:
     st.subheader("🧪 Chronological Strategy Backtester (Daily & 125-Min)")
@@ -1169,11 +1152,7 @@ with tab_bt:
     with bt_col3:
         risk_per_trade = st.number_input("Risk Per Trade (₹)", min_value=500, max_value=1000000, value=5000, step=500)
     with bt_col4:
-        exit_strategy = st.selectbox(
-            "Exit Strategy",
-            ["1:1 Target", "1:2 Target", "1:2 or Exit at End of Day"],
-            index=2
-        )
+        exit_strategy = st.selectbox("Exit Strategy", ["1:1 Target", "1:2 Target", "1:2 or Exit at End of Day"], index=2)
 
     d_col1, d_col2, d_col3 = st.columns([1.2, 1.2, 1.6])
     today_dt = get_ist_now().date()
@@ -1209,53 +1188,57 @@ with tab_bt:
             sec_ids = [sid for _, sid in scan_universe]
             with st.spinner("Pre-filtering stocks by CMP via DhanHQ MarketFeed..."):
                 ltp_map = fetch_dhan_ltp_batch(sec_ids, dhan_client_id, dhan_access_token)
+            eligible = eligible_by_price(scan_universe, ltp_map, min_cmp)
+            total = max(1, len(eligible))
 
-            eligible_universe = [
-                (sym, sid) for sym, sid in scan_universe
-                if (sid not in ltp_map) or (ltp_map[sid] > min_cmp)
-            ]
+            def bt_work(item):
+                sym, sid = item
+                try:
+                    trades, called = backtest_symbol_chronological(
+                        sym, sid, dhan_access_token, bt_tf, entry_start, entry_end,
+                        risk_per_trade=risk_per_trade, exit_strategy_choice=exit_strategy,
+                        min_price=min_cmp, base_ratio_max=base_body_pct / 100.0,
+                        leg_ratio_min=leg_body_pct / 100.0, bo_pct=bt_bo, min_move_pct=bt_move,
+                        gap_up_pct=gap_up_min_pct / 100.0, buffer_pct=test_buffer_pct / 100.0,
+                        allow_pause=allow_pause_candle)
+                    return sym, called, trades, None
+                except Exception as e:
+                    return sym, False, [], f"{sym}: {e}"
 
             progress = st.progress(0.0)
             status = st.empty()
-            bt_all_trades = []
-            api_calls_made = 0
+            bt_state = {"api": 0, "trades": [], "errs": []}
+            t0 = time.time()
+            LIMITER.retries = LIMITER.failures = 0
 
-            for idx, (sym, sid) in enumerate(eligible_universe):
-                sym_trades, called_api = backtest_symbol_chronological(
-                    sym, sid, dhan_access_token, bt_tf,
-                    entry_start, entry_end,
-                    risk_per_trade=risk_per_trade,
-                    exit_strategy_choice=exit_strategy,
-                    min_price=min_cmp,
-                    base_ratio_max=base_body_pct / 100.0,
-                    leg_ratio_min=leg_body_pct / 100.0,
-                    bo_pct=bt_bo,
-                    min_move_pct=bt_move,
-                    gap_up_pct=gap_up_min_pct / 100.0,
-                    buffer_pct=test_buffer_pct / 100.0,
-                    allow_pause=allow_pause_candle
-                )
-                bt_all_trades.extend(sym_trades)
-                if called_api:
-                    api_calls_made += 1
-                    status.text(f"Downloading delta [{idx+1}/{len(eligible_universe)}]: NSE:{sym} (API updates: {api_calls_made})...")
-                    time.sleep(0.08)
-                elif idx % 25 == 0:
-                    status.text(f"Replaying from local cache [{idx+1}/{len(eligible_universe)}]: NSE:{sym}...")
-                progress.progress((idx + 1) / len(eligible_universe))
+            def bt_progress(n, res):
+                sym, called, trades, err = res
+                bt_state["api"] += 1 if called else 0
+                bt_state["trades"].extend(trades)
+                if err:
+                    bt_state["errs"].append(err)
+                if n % 5 == 0 or n == total:
+                    progress.progress(min(1.0, n / total))
+                    status.text(f"Backtest: {n}/{total} stocks • {len(bt_state['trades'])} trades • {bt_state['api']} API downloads • {time.time() - t0:.0f}s")
 
-            status.success(f"Backtest Complete! Evaluated {len(bt_all_trades)} trades ({api_calls_made} new API downloads, {len(eligible_universe) - api_calls_made} served instantly from cache).")
-            st.session_state.bt_results = pd.DataFrame(bt_all_trades)
+            run_pool(eligible, bt_work, bt_progress)
+            msg = (f"Backtest complete in {time.time() - t0:.0f}s: {len(bt_state['trades'])} trades "
+                   f"({bt_state['api']} downloaded, {len(eligible) - bt_state['api']} from cache).")
+            if LIMITER.retries or LIMITER.failures:
+                msg += f" Rate-limit retries: {LIMITER.retries}, failed requests: {LIMITER.failures}."
+            status.success(msg)
+            if bt_state["errs"]:
+                st.warning(f"{len(bt_state['errs'])} stocks errored, e.g. {bt_state['errs'][0]}")
+            st.session_state.bt_results = pd.DataFrame(bt_state["trades"])
 
     if not st.session_state.bt_results.empty:
-        df_bt = st.session_state.bt_results.copy()
+        df_bt = st.session_state.bt_results
 
         total_trades = len(df_bt)
-        successful_trades = len(df_bt[df_bt["Status"].str.contains("Successful")])
-        unsuccessful_trades = len(df_bt[df_bt["Status"].str.contains("Unsuccessful")])
+        successful_trades = int(df_bt["Status"].str.contains("Successful").sum())
+        unsuccessful_trades = int(df_bt["Status"].str.contains("Unsuccessful").sum())
         open_trades = total_trades - successful_trades - unsuccessful_trades
         total_pnl = df_bt["Net P&L (₹)"].sum()
-
         pnl_class = "win-text" if total_pnl >= 0 else "loss-text"
 
         s1, s2, s3, s4, s5 = st.columns(5)
@@ -1266,28 +1249,28 @@ with tab_bt:
         s5.markdown(f'<div class="metric-box"><div class="metric-val {pnl_class}">₹{total_pnl:,.2f}</div><div class="metric-lbl">Total Profit / Loss</div></div>', unsafe_allow_html=True)
 
         st.markdown("### 📜 Backtest Trade Ledger")
-        st.dataframe(
-            df_bt.style.format({
-                "Entry (Proximal)": "₹{:.2f}",
-                "Distal": "₹{:.2f}",
-                "SL (Distal - 1%)": "₹{:.2f}",
-                "Target": "₹{:.2f}",
-                "Exit Price": "₹{:.2f}",
-                "Net P&L (₹)": "₹{:,.2f}"
-            }).map(
-                lambda v: "color: #10b981; font-weight: bold;" if "Successful" in str(v) else ("color: #ef4444; font-weight: bold;" if "Unsuccessful" in str(v) else ""),
-                subset=["Status"]
-            ),
-            use_container_width=True,
-            height=460
-        )
+        bt_cfg = {
+            "Entry (Proximal)": st.column_config.NumberColumn("Entry (₹)", format="%.2f"),
+            "Distal": st.column_config.NumberColumn("Distal (₹)", format="%.2f"),
+            "SL (Distal - 1%)": st.column_config.NumberColumn("SL (₹)", format="%.2f"),
+            "Target": st.column_config.NumberColumn("Target (₹)", format="%.2f"),
+            "Exit Price": st.column_config.NumberColumn("Exit (₹)", format="%.2f"),
+            "Net P&L (₹)": st.column_config.NumberColumn("Net P&L (₹)", format="%.2f"),
+        }
+        if len(df_bt) <= MAX_STYLED_ROWS:
+            shown = df_bt.style.map(
+                lambda v: "color: #10b981; font-weight: bold;" if "Successful" in str(v) and "Unsuccessful" not in str(v)
+                else ("color: #ef4444; font-weight: bold;" if "Unsuccessful" in str(v) else ""),
+                subset=["Status"])
+        else:
+            shown = df_bt
+            st.caption(f"Row colouring disabled for large ledgers (> {MAX_STYLED_ROWS} rows) to keep the page fast.")
+        st.dataframe(shown, column_config=bt_cfg, use_container_width=True, height=460, hide_index=True)
 
         st.download_button(
             "📥 Download Backtest Ledger CSV",
             data=df_bt.to_csv(index=False).encode('utf-8'),
             file_name=f"Dhan_DZ_Backtest_{bt_tf.split()[0]}_{selected_universe.split()[0]}_{datetime.now().strftime('%Y-%m-%d')}.csv",
-            mime="text/csv",
-            use_container_width=True
-        )
+            mime="text/csv", use_container_width=True)
     else:
         st.info("Configure your Stock Universe in the sidebar and your backtest settings above, then click **'🔬 Run Chronological Backtest'**.")
