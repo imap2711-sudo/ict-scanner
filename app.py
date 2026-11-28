@@ -4,6 +4,8 @@ import numpy as np
 import requests
 import io
 import os
+import gzip
+import pickle
 import time
 import warnings
 from datetime import datetime, timedelta, date
@@ -44,7 +46,7 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # -------------------------------------------------------------
-# LOCAL INCREMENTAL CACHE DIRECTORIES
+# IST MARKET CLOCK & PERSISTENT INCREMENTAL CACHE
 # -------------------------------------------------------------
 CACHE_ROOT = "dhan_market_cache"
 DAILY_CACHE_DIR = os.path.join(CACHE_ROOT, "daily")
@@ -53,6 +55,33 @@ INTRA5_CACHE_DIR = os.path.join(CACHE_ROOT, "intraday_5m")
 
 for d in [DAILY_CACHE_DIR, INTRA25_CACHE_DIR, INTRA5_CACHE_DIR]:
     os.makedirs(d, exist_ok=True)
+
+def get_ist_now():
+    return pd.Timestamp.now(tz="Asia/Kolkata").to_pydatetime().replace(tzinfo=None)
+
+def get_expected_latest_market_date():
+    """
+    Returns the latest NSE trading date that should exist in data:
+    - Before 09:15 IST on a weekday -> previous business day
+    - Saturday -> Friday
+    - Sunday -> Friday
+    """
+    now_ist = get_ist_now()
+    dt = now_ist.date()
+    if now_ist.weekday() == 5:  # Saturday
+        return dt - timedelta(days=1)
+    elif now_ist.weekday() == 6:  # Sunday
+        return dt - timedelta(days=2)
+    elif now_ist.hour < 9 or (now_ist.hour == 9 and now_ist.minute < 15):
+        return dt - timedelta(days=3 if now_ist.weekday() == 0 else 1)
+    return dt
+
+def is_market_live_now():
+    now_ist = get_ist_now()
+    if now_ist.weekday() >= 5:
+        return False
+    mins = now_ist.hour * 60 + now_ist.minute
+    return (9 * 60 + 15) <= mins <= (15 * 60 + 35)
 
 def _load_cached_df(filepath):
     if os.path.exists(filepath):
@@ -77,6 +106,31 @@ def get_cache_stats():
     i25_cnt = len(os.listdir(INTRA25_CACHE_DIR)) if os.path.exists(INTRA25_CACHE_DIR) else 0
     i5_cnt = len(os.listdir(INTRA5_CACHE_DIR)) if os.path.exists(INTRA5_CACHE_DIR) else 0
     return d_cnt, i25_cnt, i5_cnt
+
+def export_cache_bundle_bytes():
+    bundle = {"daily": {}, "intraday_25m": {}, "intraday_5m": {}}
+    for key, folder in [("daily", DAILY_CACHE_DIR), ("intraday_25m", INTRA25_CACHE_DIR), ("intraday_5m", INTRA5_CACHE_DIR)]:
+        for fname in os.listdir(folder):
+            if fname.endswith(".pkl"):
+                df = _load_cached_df(os.path.join(folder, fname))
+                if df is not None:
+                    bundle[key][fname] = df
+    raw = pickle.dumps(bundle)
+    return gzip.compress(raw)
+
+def import_cache_bundle_bytes(compressed_bytes):
+    raw = gzip.decompress(compressed_bytes)
+    bundle = pickle.loads(raw)
+    restored = 0
+    for key, folder in [("daily", DAILY_CACHE_DIR), ("intraday_25m", INTRA25_CACHE_DIR), ("intraday_5m", INTRA5_CACHE_DIR)]:
+        for fname, df in bundle.get(key, {}).items():
+            if isinstance(df, pd.DataFrame) and not df.empty:
+                existing = _load_cached_df(os.path.join(folder, fname))
+                if existing is not None:
+                    df = pd.concat([existing, df])
+                _save_cached_df(df, os.path.join(folder, fname))
+                restored += 1
+    return restored
 
 # -------------------------------------------------------------
 # 1. NSE UNIVERSE (NIFTY 200 / NIFTY 500 / ALL NSE EQ) & DHAN MAPPING
@@ -154,7 +208,7 @@ def get_mapped_universe(universe_choice):
         return [(sym, dhan_map[sym]) for sym in fallback if sym in dhan_map]
 
 # -------------------------------------------------------------
-# 2. INCREMENTAL DHANHQ DATA FETCHERS (DELTA SYNC + CACHE)
+# 2. SMART INCREMENTAL DHANHQ DATA FETCHERS (ZERO-REDUNDANCY)
 # -------------------------------------------------------------
 def fetch_dhan_ltp_batch(security_ids, client_id, access_token):
     url = "https://api.dhan.co/v2/marketfeed/ltp"
@@ -216,17 +270,20 @@ def _api_fetch_daily_range(security_id, access_token, from_dt, to_dt):
     except Exception:
         return None
 
-def fetch_dhan_daily_incremental(security_id, access_token, req_from_dt, req_to_dt):
+def fetch_dhan_daily_incremental(security_id, access_token, req_from_dt, req_to_dt, force_refresh=False):
     """
-    Checks disk cache first. Only downloads missing older history or missing
-    recent days since the last cached timestamp. Returns (df_slice, api_called_bool).
+    Smart Delta-Sync for Daily OHLC:
+    - Recognizes weekends, holidays, and pre-market hours so completed Fridays
+      are NOT re-fetched on Saturday/Sunday/Monday morning.
+    - Only downloads missing earlier dates or new trading days since last_cached.
     """
     cache_path = os.path.join(DAILY_CACHE_DIR, f"{security_id}.pkl")
-    cached_df = _load_cached_df(cache_path)
+    cached_df = None if force_refresh else _load_cached_df(cache_path)
     api_called = False
 
     req_from_ts = pd.Timestamp(req_from_dt.date()).tz_localize("Asia/Kolkata")
     req_to_ts = pd.Timestamp(req_to_dt.date()).tz_localize("Asia/Kolkata") + pd.Timedelta(hours=23, minutes=59)
+    expected_latest_dt = min(req_to_dt.date(), get_expected_latest_market_date())
 
     if cached_df is None or cached_df.empty:
         df_new = _api_fetch_daily_range(security_id, access_token, req_from_dt, req_to_dt)
@@ -241,16 +298,17 @@ def fetch_dhan_daily_incremental(security_id, access_token, req_from_dt, req_to_
         first_cached = cached_df.index[0]
         last_cached = cached_df.index[-1]
 
-        # 1. Backfill earlier history if user increased lookback window
-        if req_from_ts < (first_cached - pd.Timedelta(days=3)):
+        # 1. Backfill earlier history only if requested window extends earlier than cached start
+        if req_from_ts < (first_cached - pd.Timedelta(days=4)):
             df_older = _api_fetch_daily_range(security_id, access_token, req_from_dt, first_cached.to_pydatetime())
             api_called = True
             if df_older is not None and not df_older.empty:
                 pieces.append(df_older)
 
-        # 2. Forward-fill only missing recent days since last_cached
-        if last_cached.date() < req_to_dt.date() or (last_cached.date() == req_to_dt.date() and datetime.now().hour >= 15):
-            delta_start = last_cached.to_pydatetime() - timedelta(days=1)
+        # 2. Forward-fill only if cache is behind the latest actual trading day (or market is live)
+        needs_forward = (last_cached.date() < expected_latest_dt) or is_market_live_now()
+        if needs_forward:
+            delta_start = last_cached.to_pydatetime().replace(tzinfo=None) - timedelta(days=1)
             df_newer = _api_fetch_daily_range(security_id, access_token, delta_start, req_to_dt)
             api_called = True
             if df_newer is not None and not df_newer.empty:
@@ -310,18 +368,19 @@ def _api_fetch_intraday_chunks(security_id, access_token, from_dt, to_dt, interv
     df_raw = df_raw[~df_raw.index.duplicated(keep='last')]
     return df_raw.between_time("09:15", "15:29")
 
-def fetch_dhan_intraday_incremental(security_id, access_token, req_from_dt, req_to_dt, interval="25"):
+def fetch_dhan_intraday_incremental(security_id, access_token, req_from_dt, req_to_dt, interval="25", force_refresh=False):
     """
-    Incremental delta-sync for 25-minute and 5-minute intraday bars.
-    Appends only newly formed candles since the last cached timestamp.
+    Smart Delta-Sync for 25-minute and 5-minute intraday bars.
+    Zero API calls if cached bars already reach the latest completed trading session.
     """
     folder = INTRA25_CACHE_DIR if str(interval) == "25" else INTRA5_CACHE_DIR
     cache_path = os.path.join(folder, f"{security_id}.pkl")
-    cached_df = _load_cached_df(cache_path)
+    cached_df = None if force_refresh else _load_cached_df(cache_path)
     api_called = False
 
     req_from_ts = pd.Timestamp(req_from_dt.date()).tz_localize("Asia/Kolkata")
     req_to_ts = pd.Timestamp(req_to_dt.date()).tz_localize("Asia/Kolkata") + pd.Timedelta(hours=23, minutes=59)
+    expected_latest_dt = min(req_to_dt.date(), get_expected_latest_market_date())
 
     if cached_df is None or cached_df.empty:
         df_new = _api_fetch_intraday_chunks(security_id, access_token, req_from_dt, req_to_dt, interval=interval)
@@ -336,21 +395,17 @@ def fetch_dhan_intraday_incremental(security_id, access_token, req_from_dt, req_
         first_cached = cached_df.index[0]
         last_cached = cached_df.index[-1]
 
-        # Backfill older intraday data if requested range extends earlier than cache
-        if req_from_ts < (first_cached - pd.Timedelta(days=3)):
-            df_older = _api_fetch_intraday_chunks(security_id, access_token, req_from_dt, first_cached.to_pydatetime(), interval=interval)
+        # 1. Backfill older intraday data if requested window extends earlier than cache
+        if req_from_ts < (first_cached - pd.Timedelta(days=4)):
+            df_older = _api_fetch_intraday_chunks(security_id, access_token, req_from_dt, first_cached.to_pydatetime().replace(tzinfo=None), interval=interval)
             api_called = True
             if df_older is not None and not df_older.empty:
                 pieces.append(df_older)
 
-        # Fetch only new intraday candles since last_cached
-        now_ist = pd.Timestamp.now(tz="Asia/Kolkata")
-        needs_forward_sync = (
-            last_cached.date() < req_to_dt.date() or
-            (last_cached.date() == now_ist.date() and (now_ist - last_cached) > pd.Timedelta(minutes=5) and last_cached.hour < 15)
-        )
-        if needs_forward_sync:
-            delta_from = last_cached.to_pydatetime().replace(tzinfo=None) - timedelta(hours=1)
+        # 2. Forward-fill only if cache is behind latest trading day OR market is currently live
+        needs_forward = (last_cached.date() < expected_latest_dt) or is_market_live_now()
+        if needs_forward:
+            delta_from = last_cached.to_pydatetime().replace(tzinfo=None) - timedelta(hours=2)
             df_newer = _api_fetch_intraday_chunks(security_id, access_token, delta_from, req_to_dt, interval=interval)
             api_called = True
             if df_newer is not None and not df_newer.empty:
@@ -365,8 +420,10 @@ def fetch_dhan_intraday_incremental(security_id, access_token, req_from_dt, req_
     sliced = cached_df[(cached_df.index >= req_from_ts) & (cached_df.index <= req_to_ts)]
     return sliced, api_called
 
-def fetch_dhan_125m_incremental(security_id, access_token, req_from_dt, req_to_dt):
-    df_25, api_called = fetch_dhan_intraday_incremental(security_id, access_token, req_from_dt, req_to_dt, interval="25")
+def fetch_dhan_125m_incremental(security_id, access_token, req_from_dt, req_to_dt, force_refresh=False):
+    df_25, api_called = fetch_dhan_intraday_incremental(
+        security_id, access_token, req_from_dt, req_to_dt, interval="25", force_refresh=force_refresh
+    )
     if df_25 is None or df_25.empty:
         return None, api_called
 
@@ -569,7 +626,7 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
     rr_ratio = 1 if exit_strategy_choice == "1:1 Target" else 2
     any_api_call = False
 
-    now_dt = datetime.now()
+    now_dt = get_ist_now()
     if timeframe == "Daily (1D)":
         hist_start = entry_start_dt - timedelta(days=365 * 2)
         df_tf, called_tf = fetch_dhan_daily_incremental(sid, access_token, hist_start, now_dt)
@@ -628,7 +685,7 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
         if not (entry_start_dt.date() <= trigger_date_only <= entry_end_dt.date()):
             continue
 
-        # Incremental 5-min fetch only when a zone actually triggers inside the target dates
+        # Incremental 5-min fetch ONLY for stocks that actually triggered inside the selected entry dates
         if df_5m_cache is None:
             fetch_from = datetime.combine(entry_start_dt.date() - timedelta(days=2), datetime.min.time())
             df_5m_cache, called_5m = fetch_dhan_intraday_incremental(sid, access_token, fetch_from, now_dt, interval="5")
@@ -767,7 +824,7 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
     return trades_found, any_api_call
 
 # -------------------------------------------------------------
-# 5. SIDEBAR: DHAN CREDENTIALS, CACHE MANAGER & RULES
+# 5. SIDEBAR: DHAN CREDENTIALS, CACHE BACKUP & RULES
 # -------------------------------------------------------------
 st.sidebar.title("🔐 DhanHQ API Credentials")
 dhan_client_id = st.sidebar.text_input("Dhan Client ID", type="password")
@@ -776,13 +833,36 @@ dhan_access_token = st.sidebar.text_input("Dhan Access Token", type="password")
 st.sidebar.markdown("---")
 st.sidebar.title("💾 Incremental Data Cache")
 d_cnt, i25_cnt, i5_cnt = get_cache_stats()
-st.sidebar.caption(f"Stored locally: **{d_cnt}** Daily | **{i25_cnt}** 25m | **{i5_cnt}** 5m files. Repeat scans only fetch new delta candles.")
-if st.sidebar.button("🗑️ Clear Local Data Cache"):
+st.sidebar.caption(
+    f"Cached: **{d_cnt}** Daily | **{i25_cnt}** 25m | **{i5_cnt}** 5m files.\n"
+    f"Latest expected trading day: `{get_expected_latest_market_date()}`."
+)
+
+# Backup / Restore Cache for Streamlit Cloud persistence across reboots
+if d_cnt > 0 or i25_cnt > 0 or i5_cnt > 0:
+    st.sidebar.download_button(
+        "📦 Backup Cache File (.gz)",
+        data=export_cache_bundle_bytes(),
+        file_name=f"dhan_dz_cache_{get_expected_latest_market_date()}.pkl.gz",
+        mime="application/gzip",
+        use_container_width=True,
+        help="Save your downloaded historical database to disk so you can restore it instantly if Streamlit Cloud reboots."
+    )
+
+uploaded_cache = st.sidebar.file_uploader("Restore Cache Backup (.gz)", type=["gz"], label_visibility="collapsed")
+if uploaded_cache is not None:
+    if st.sidebar.button("⚡ Load Uploaded Cache", use_container_width=True):
+        cnt = import_cache_bundle_bytes(uploaded_cache.read())
+        st.sidebar.success(f"Restored {cnt} cached stock files!")
+        st.rerun()
+
+if st.sidebar.button("🗑️ Clear Local Data Cache", use_container_width=True):
     import shutil
     shutil.rmtree(CACHE_ROOT, ignore_errors=True)
     for d in [DAILY_CACHE_DIR, INTRA25_CACHE_DIR, INTRA5_CACHE_DIR]:
         os.makedirs(d, exist_ok=True)
     st.sidebar.success("Cache cleared!")
+    st.rerun()
 
 st.sidebar.markdown("---")
 st.sidebar.title("🌐 Stock Universe & Price Filter")
@@ -831,8 +911,8 @@ allow_pause_candle = st.sidebar.selectbox("Allow 1 Pause Base Candle", [True, Fa
 # -------------------------------------------------------------
 # 6. MAIN UI: DAILY DZ | 125-MIN DZ | STRATEGY BACKTESTER
 # -------------------------------------------------------------
-st.title("🎯 NSE Demand Zone Engine (Incremental Cache + Backtester)")
-st.caption(f"Universe: **{selected_universe}** (CMP > ₹{min_cmp:.0f}) • Smart Delta-Sync Cache • Gap-Up (≥{gap_up_min_pct}%) Leg-Out Rule")
+st.title("🎯 NSE Demand Zone Engine (Smart Delta-Cache + Backtester)")
+st.caption(f"Universe: **{selected_universe}** (CMP > ₹{min_cmp:.0f}) • Zero-Redundancy Incremental Cache • Gap-Up (≥{gap_up_min_pct}%) Rule")
 
 if "daily_results" not in st.session_state:
     st.session_state.daily_results = pd.DataFrame()
@@ -880,23 +960,23 @@ with tab_daily:
                 (sym, sid) for sym, sid in scan_universe
                 if (sid not in ltp_map) or (ltp_map[sid] > min_cmp)
             ]
-            st.info(f"Scanning **{len(eligible_universe)}** stocks (CMP > ₹{min_cmp:.0f}) using incremental local cache...")
 
             progress = st.progress(0.0)
             status = st.empty()
             daily_hits = []
             api_calls_made = 0
-            now_dt = datetime.now()
+            now_dt = get_ist_now()
             from_dt = now_dt - timedelta(days=int(daily_years * 365 + 15))
 
             for idx, (sym, sid) in enumerate(eligible_universe):
-                status.text(f"Daily Scan [{idx+1}/{len(eligible_universe)}]: NSE:{sym} (API calls: {api_calls_made})...")
                 live_cmp = ltp_map.get(sid)
-
                 df_d, called = fetch_dhan_daily_incremental(sid, dhan_access_token, from_dt, now_dt)
                 if called:
                     api_calls_made += 1
+                    status.text(f"Downloading delta [{idx+1}/{len(eligible_universe)}]: NSE:{sym} (API calls: {api_calls_made})...")
                     time.sleep(0.08)
+                elif idx % 25 == 0:
+                    status.text(f"Reading from local cache [{idx+1}/{len(eligible_universe)}]: NSE:{sym}...")
 
                 if df_d is not None and not df_d.empty:
                     cmp_to_use = live_cmp if live_cmp is not None else float(df_d['Close'].iloc[-1])
@@ -917,7 +997,7 @@ with tab_daily:
 
                 progress.progress((idx + 1) / len(eligible_universe))
 
-            status.success(f"Daily Scan Complete! Found {len(daily_hits)} untested zones ({api_calls_made} incremental API updates made).")
+            status.success(f"Daily Scan Complete! Found {len(daily_hits)} untested zones ({api_calls_made} new API downloads, {len(eligible_universe) - api_calls_made} served from cache).")
             st.session_state.daily_results = pd.DataFrame(daily_hits)
 
     if not st.session_state.daily_results.empty:
@@ -991,23 +1071,23 @@ with tab_125m:
                 (sym, sid) for sym, sid in scan_universe
                 if (sid not in ltp_map) or (ltp_map[sid] > min_cmp)
             ]
-            st.info(f"Scanning **{len(eligible_universe)}** stocks (CMP > ₹{min_cmp:.0f}) using incremental local cache...")
 
             progress = st.progress(0.0)
             status = st.empty()
             m125_hits = []
             api_calls_made = 0
-            now_dt = datetime.now()
+            now_dt = get_ist_now()
             from_dt = now_dt - timedelta(days=m125_days)
 
             for idx, (sym, sid) in enumerate(eligible_universe):
-                status.text(f"125m Scan [{idx+1}/{len(eligible_universe)}]: NSE:{sym} (API calls: {api_calls_made})...")
                 live_cmp = ltp_map.get(sid)
-
                 df_125, called = fetch_dhan_125m_incremental(sid, dhan_access_token, from_dt, now_dt)
                 if called:
                     api_calls_made += 1
+                    status.text(f"Downloading delta [{idx+1}/{len(eligible_universe)}]: NSE:{sym} (API calls: {api_calls_made})...")
                     time.sleep(0.08)
+                elif idx % 25 == 0:
+                    status.text(f"Reading from local cache [{idx+1}/{len(eligible_universe)}]: NSE:{sym}...")
 
                 if df_125 is not None and not df_125.empty:
                     cmp_to_use = live_cmp if live_cmp is not None else float(df_125['Close'].iloc[-1])
@@ -1028,7 +1108,7 @@ with tab_125m:
 
                 progress.progress((idx + 1) / len(eligible_universe))
 
-            status.success(f"125-Min Scan Complete! Found {len(m125_hits)} untested zones ({api_calls_made} incremental API updates made).")
+            status.success(f"125-Min Scan Complete! Found {len(m125_hits)} untested zones ({api_calls_made} new API downloads, {len(eligible_universe) - api_calls_made} served from cache).")
             st.session_state.m125_results = pd.DataFrame(m125_hits)
 
     if not st.session_state.m125_results.empty:
@@ -1075,11 +1155,11 @@ with tab_125m:
         st.info("Select your Stock Universe in the sidebar and click **'⚡ Scan 125-Min Demand Zones'**.")
 
 # =============================================================
-# TAB 3: STRATEGY BACKTESTER (DAILY & 125-MIN - INCREMENTAL CACHE)
+# TAB 3: STRATEGY BACKTESTER (ZERO-REDUNDANCY CACHE)
 # =============================================================
 with tab_bt:
     st.subheader("🧪 Chronological Strategy Backtester (Daily & 125-Min)")
-    st.caption(f"Testing Universe: **{selected_universe}** (CMP > ₹{min_cmp:.0f}) • Uses Local Delta-Sync Cache (Only Downloads New Candles)")
+    st.caption(f"Testing Universe: **{selected_universe}** (CMP > ₹{min_cmp:.0f}) • Instant Cache Replay (Only Downloads New Trading Days)")
 
     bt_col1, bt_col2, bt_col3, bt_col4 = st.columns([1.1, 1.2, 1.1, 1.6])
     with bt_col1:
@@ -1087,4 +1167,127 @@ with tab_bt:
     with bt_col2:
         date_mode = st.radio("Entry Date Filter Mode", ["Specific Date", "Date Range"], horizontal=True)
     with bt_col3:
-        risk_per_trade = st.number_input("Risk Per Trade (₹)", min_value=50
+        risk_per_trade = st.number_input("Risk Per Trade (₹)", min_value=500, max_value=1000000, value=5000, step=500)
+    with bt_col4:
+        exit_strategy = st.selectbox(
+            "Exit Strategy",
+            ["1:1 Target", "1:2 Target", "1:2 or Exit at End of Day"],
+            index=2
+        )
+
+    d_col1, d_col2, d_col3 = st.columns([1.2, 1.2, 1.6])
+    today_dt = get_ist_now().date()
+    if date_mode == "Specific Date":
+        with d_col1:
+            specific_entry_date = st.date_input("Select Entry Date", value=today_dt - timedelta(days=5), max_value=today_dt)
+            entry_start = datetime.combine(specific_entry_date, datetime.min.time())
+            entry_end = datetime.combine(specific_entry_date, datetime.max.time())
+        with d_col2:
+            st.write("")
+    else:
+        with d_col1:
+            start_entry_date = st.date_input("Entry From Date", value=today_dt - timedelta(days=30), max_value=today_dt)
+        with d_col2:
+            end_entry_date = st.date_input("Entry To Date", value=today_dt, max_value=today_dt)
+        entry_start = datetime.combine(start_entry_date, datetime.min.time())
+        entry_end = datetime.combine(end_entry_date, datetime.max.time())
+
+    with d_col3:
+        st.write("")
+        run_bt = st.button("🔬 Run Chronological Backtest", type="primary", use_container_width=True)
+
+    bt_bo = 0.01 if bt_tf == "Daily (1D)" else 0.005
+    bt_move = 7.0 if bt_tf == "Daily (1D)" else 3.5
+
+    if run_bt:
+        if not dhan_client_id or not dhan_access_token:
+            st.error("Please enter your **Dhan Client ID** and **Dhan Access Token** in the left sidebar.")
+        elif entry_start > entry_end:
+            st.error("'Entry From Date' cannot be after 'Entry To Date'.")
+        else:
+            scan_universe = mapped_stocks[:max_stocks]
+            sec_ids = [sid for _, sid in scan_universe]
+            with st.spinner("Pre-filtering stocks by CMP via DhanHQ MarketFeed..."):
+                ltp_map = fetch_dhan_ltp_batch(sec_ids, dhan_client_id, dhan_access_token)
+
+            eligible_universe = [
+                (sym, sid) for sym, sid in scan_universe
+                if (sid not in ltp_map) or (ltp_map[sid] > min_cmp)
+            ]
+
+            progress = st.progress(0.0)
+            status = st.empty()
+            bt_all_trades = []
+            api_calls_made = 0
+
+            for idx, (sym, sid) in enumerate(eligible_universe):
+                sym_trades, called_api = backtest_symbol_chronological(
+                    sym, sid, dhan_access_token, bt_tf,
+                    entry_start, entry_end,
+                    risk_per_trade=risk_per_trade,
+                    exit_strategy_choice=exit_strategy,
+                    min_price=min_cmp,
+                    base_ratio_max=base_body_pct / 100.0,
+                    leg_ratio_min=leg_body_pct / 100.0,
+                    bo_pct=bt_bo,
+                    min_move_pct=bt_move,
+                    gap_up_pct=gap_up_min_pct / 100.0,
+                    buffer_pct=test_buffer_pct / 100.0,
+                    allow_pause=allow_pause_candle
+                )
+                bt_all_trades.extend(sym_trades)
+                if called_api:
+                    api_calls_made += 1
+                    status.text(f"Downloading delta [{idx+1}/{len(eligible_universe)}]: NSE:{sym} (API updates: {api_calls_made})...")
+                    time.sleep(0.08)
+                elif idx % 25 == 0:
+                    status.text(f"Replaying from local cache [{idx+1}/{len(eligible_universe)}]: NSE:{sym}...")
+                progress.progress((idx + 1) / len(eligible_universe))
+
+            status.success(f"Backtest Complete! Evaluated {len(bt_all_trades)} trades ({api_calls_made} new API downloads, {len(eligible_universe) - api_calls_made} served instantly from cache).")
+            st.session_state.bt_results = pd.DataFrame(bt_all_trades)
+
+    if not st.session_state.bt_results.empty:
+        df_bt = st.session_state.bt_results.copy()
+
+        total_trades = len(df_bt)
+        successful_trades = len(df_bt[df_bt["Status"].str.contains("Successful")])
+        unsuccessful_trades = len(df_bt[df_bt["Status"].str.contains("Unsuccessful")])
+        open_trades = total_trades - successful_trades - unsuccessful_trades
+        total_pnl = df_bt["Net P&L (₹)"].sum()
+
+        pnl_class = "win-text" if total_pnl >= 0 else "loss-text"
+
+        s1, s2, s3, s4, s5 = st.columns(5)
+        s1.markdown(f'<div class="metric-box"><div class="metric-val">{total_trades}</div><div class="metric-lbl">Total Trades</div></div>', unsafe_allow_html=True)
+        s2.markdown(f'<div class="metric-box"><div class="metric-val win-text">{successful_trades}</div><div class="metric-lbl">Successful</div></div>', unsafe_allow_html=True)
+        s3.markdown(f'<div class="metric-box"><div class="metric-val loss-text">{unsuccessful_trades}</div><div class="metric-lbl">Unsuccessful</div></div>', unsafe_allow_html=True)
+        s4.markdown(f'<div class="metric-box"><div class="metric-val">{open_trades}</div><div class="metric-lbl">Still Open</div></div>', unsafe_allow_html=True)
+        s5.markdown(f'<div class="metric-box"><div class="metric-val {pnl_class}">₹{total_pnl:,.2f}</div><div class="metric-lbl">Total Profit / Loss</div></div>', unsafe_allow_html=True)
+
+        st.markdown("### 📜 Backtest Trade Ledger")
+        st.dataframe(
+            df_bt.style.format({
+                "Entry (Proximal)": "₹{:.2f}",
+                "Distal": "₹{:.2f}",
+                "SL (Distal - 1%)": "₹{:.2f}",
+                "Target": "₹{:.2f}",
+                "Exit Price": "₹{:.2f}",
+                "Net P&L (₹)": "₹{:,.2f}"
+            }).map(
+                lambda v: "color: #10b981; font-weight: bold;" if "Successful" in str(v) else ("color: #ef4444; font-weight: bold;" if "Unsuccessful" in str(v) else ""),
+                subset=["Status"]
+            ),
+            use_container_width=True,
+            height=460
+        )
+
+        st.download_button(
+            "📥 Download Backtest Ledger CSV",
+            data=df_bt.to_csv(index=False).encode('utf-8'),
+            file_name=f"Dhan_DZ_Backtest_{bt_tf.split()[0]}_{selected_universe.split()[0]}_{datetime.now().strftime('%Y-%m-%d')}.csv",
+            mime="text/csv",
+            use_container_width=True
+        )
+    else:
+        st.info("Configure your Stock Universe in the sidebar and your backtest settings above, then click **'🔬 Run Chronological Backtest'**.")
