@@ -572,7 +572,8 @@ def _api_fetch_intraday_chunks(security_id, access_token, from_dt, to_dt, interv
         return pd.DataFrame()
     df_raw = pd.concat(chunks).sort_index()
     df_raw = df_raw[~df_raw.index.duplicated(keep='last')]
-    return df_raw.between_time("09:15", "15:29")
+    end_t = "15:30" if str(interval) == "1" else "15:29"
+    return df_raw.between_time("09:15", end_t)
 
 
 def _incremental_fetch(kind, sid, req_from_dt, req_to_dt, fetch_range, force_refresh=False):
@@ -666,7 +667,13 @@ def fetch_dhan_1m_for_date(security_id, access_token, target_date):
 
     day_start = datetime.combine(target_date, datetime.min.time())
     day_end = datetime.combine(target_date, datetime.max.time())
-    df_1m = _api_fetch_intraday_chunks(security_id, access_token, day_start, day_end, interval="1")
+    df_1m = None
+    for attempt in range(3):
+        df_1m = _api_fetch_intraday_chunks(security_id, access_token, day_start, day_end, interval="1")
+        if df_1m is not None:
+            break
+        time.sleep(1.2 * (attempt + 1))
+
     if df_1m is not None and not df_1m.empty:
         if target_date < get_expected_latest_market_date() or not is_market_live_now():
             _save_cached_df(df_1m, cache_path)
@@ -904,7 +911,8 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
                                   min_price, base_ratio_max, leg_ratio_min,
                                   bo_pct, min_move_pct, gap_up_pct,
                                   buffer_pct, allow_pause, zone_width_thr_pct=2.0,
-                                  entry_before_1230=False, include_shorts=False, use_1m_drilldown=True):
+                                  entry_before_1230=False, include_shorts=False, use_1m_drilldown=True,
+                                  no_overlapping_trades=True):
     dynamic_rr = exit_strategy_choice.startswith("Zone-width RR")
     is_eod_exit = (exit_strategy_choice == "1:2 or Exit at End of Day"
                    or (dynamic_rr and exit_strategy_choice.endswith("End of Day")))
@@ -949,7 +957,10 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
     has5 = False
     m5a = None
     idx5 = day5 = None
+    # Sort patterns chronologically by first_legout_idx so earlier zones claim the symbol first
+    all_patterns.sort(key=lambda x: (x["first_legout_idx"], x["last_legout_idx"]))
     trades_found = []
+    occupied_intervals = []  # list of (entry_ts, exit_ts) to prevent overlapping same-symbol positions
 
     for p in all_patterns:
         i = p["first_legout_idx"]
@@ -1056,15 +1067,20 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
                         c1 = -c1r if is_short else c1r
                         idx1 = df1.index
 
-                        s1 = int(idx1.searchsorted(m5_touch_ts, side="left"))
+                        # DhanHQ 1m candles are timestamped by candle close (09:16..15:30), whereas 5m bars
+                        # use candle open (09:15..15:25). Thus 5m bar T corresponds to 1m bars T+1m .. T+5m.
+                        is_close_ts_1m = (idx1[0].hour == 9 and idx1[0].minute == 16)
+                        search_start_1m = (m5_touch_ts + pd.Timedelta(minutes=1)) if is_close_ts_1m else m5_touch_ts
+                        s1 = int(idx1.searchsorted(search_start_1m, side="left"))
                         e1 = _first_true(l1 <= tripwire, s1)
                         if e1 >= 0:
                             resolved_on_1m = True
                             exact_entry_ts = idx1[e1]
                             if cutoff is not None and (exact_entry_ts.hour * 60 + exact_entry_ts.minute) >= cutoff:
                                 continue
-                            # Skip unrealistic entries on the final square-off bars (15:25-15:29) for intraday EOD strategies
-                            if is_eod_exit and exact_entry_ts.hour == 15 and exact_entry_ts.minute >= 25:
+                            # Skip unrealistic entries on the final 5m square-off bar (15:26-15:30 on close-stamped 1m, 15:25-15:29 otherwise)
+                            eod_min_cut = 26 if is_close_ts_1m else 25
+                            if is_eod_exit and exact_entry_ts.hour == 15 and exact_entry_ts.minute >= eod_min_cut:
                                 continue
 
                             fill_src = "1m"
@@ -1168,8 +1184,19 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
                 exit_ts_str = tf_idx[end_i - 1].strftime(fmt_tf)
                 outcome = "Successful (EOD Close Profit)" if exit_price > proximal else "Unsuccessful (EOD Close Loss)"
 
+        # Resolve exit timestamp for overlap checking
+        end_of_data_ts = idx1[-1] if (has5 and fill_src == "1m") else (idx5[-1] if has5 else tf_idx[-1])
+        trade_exit_ts = pd.Timestamp(exit_ts_str).tz_localize(IST) if exit_ts_str != "-" else end_of_data_ts
+
+        if no_overlapping_trades and outcome != "Unverified (no 5m touch)":
+            if any((exact_entry_ts < prev_exit) and (trade_exit_ts > prev_entry) for prev_entry, prev_exit in occupied_intervals):
+                continue
+
         qty = max(1, int(risk_per_trade / risk_per_share))
         pnl = qty * (exit_price - proximal)           # mirrored space: correct for both longs and shorts
+
+        if outcome not in ("Unverified (no 5m touch)", "Skipped (Gapped Past SL)"):
+            occupied_intervals.append((exact_entry_ts, trade_exit_ts))
 
         trades_found.append({
             "Symbol": f"NSE:{symbol}",
@@ -1540,6 +1567,8 @@ with tab_bt:
         use_1m_drilldown = st.checkbox("1-Min precision fills (prevent intra-bar look-ahead bias)", value=True,
                                        help="After a 5-min bar touches Proximal, fetches 1-min candles for that trading day "
                                             "to sequence exact entry, SL, target, and gap-through fills (falls back to 5m if unavailable).")
+        no_overlapping_trades = st.checkbox("Prevent overlapping trades on same stock", value=True,
+                                            help="Skips new zone entries on a stock while another trade on that same stock is still open.")
 
     d_col1, d_col2, d_col3 = st.columns([1.2, 1.2, 1.6])
     today_dt = get_ist_now().date()
@@ -1589,7 +1618,7 @@ with tab_bt:
                         gap_up_pct=gap_up_min_pct / 100.0, buffer_pct=test_buffer_pct / 100.0,
                         allow_pause=allow_pause_candle, zone_width_thr_pct=zone_thr,
                         entry_before_1230=entry_before_1230, include_shorts=include_shorts,
-                        use_1m_drilldown=use_1m_drilldown)
+                        use_1m_drilldown=use_1m_drilldown, no_overlapping_trades=no_overlapping_trades)
                     return sym, called, trades, None
                 except Exception as e:
                     return sym, False, [], f"{sym}: {e}"
