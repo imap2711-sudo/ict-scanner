@@ -1,5 +1,4 @@
 import streamlit as st
-streamlit run app.py
 import pandas as pd
 import numpy as np
 import requests
@@ -1204,8 +1203,15 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
                 outcome = "Successful (EOD Close Profit)" if exit_price > proximal else "Unsuccessful (EOD Close Loss)"
 
         # Resolve exit timestamp for overlap checking
-        end_of_data_ts = idx1[-1] if (has5 and fill_src == "1m") else (idx5[-1] if has5 else tf_idx[-1])
-        trade_exit_ts = pd.Timestamp(exit_ts_str).tz_localize(IST) if exit_ts_str != "-" else end_of_data_ts
+        end_of_data_ts = idx5[-1] if has5 else tf_idx[-1]
+        if exit_ts_str != "-":
+            try:
+                ts_parsed = pd.Timestamp(exit_ts_str)
+                trade_exit_ts = ts_parsed.tz_localize(IST) if ts_parsed.tzinfo is None else ts_parsed.tz_convert(IST)
+            except Exception:
+                trade_exit_ts = end_of_data_ts
+        else:
+            trade_exit_ts = end_of_data_ts
 
         if no_overlapping_trades and outcome != "Unverified (no 5m touch)":
             if any((exact_entry_ts < prev_exit) and (trade_exit_ts > prev_entry) for prev_entry, prev_exit in occupied_intervals):
