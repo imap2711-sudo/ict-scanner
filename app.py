@@ -1012,6 +1012,12 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
             fill_src = "5m" if e >= 0 else "5m (no touch found)"
             if e < 0 and cutoff is not None and (trigger_bar_ts.hour * 60 + trigger_bar_ts.minute) >= cutoff:
                 continue
+            if e < 0:
+                # The coarse bar says the zone was touched but 5m data shows no touch (usually a gap in the 5m data).
+                # The fill can't be verified, so do NOT mark it to the latest price (that once booked a fake
+                # +Rs 77k "open" profit). Record it with zero P&L so it is visible but harmless.
+                outcome = "Unverified (no 5m touch)"
+                exit_price = proximal
 
             if e >= 0:
                 exact_entry_ts = idx5[e]
@@ -1542,6 +1548,12 @@ with tab_bt:
                              "Net P&L (₹)": round(float(g["Net P&L (₹)"].sum()), 2)})
             st.markdown("#### Long vs Short")
             st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+        n_unv = int(df_bt["Status"].str.startswith("Unverified").sum())
+        if n_unv:
+            st.warning(f"{n_unv} trade(s) could not be verified on 5-minute data (the zone looked touched on the coarser "
+                       f"bars but no 5m touch exists, usually a gap in the 5m data). They are shown with zero P&L. "
+                       f"Clear the 5m cache for that stock and re-run to retry the download.")
 
         if "Fill Source" in df_bt.columns:
             n_fb = int(df_bt["Fill Source"].str.contains("no 5m data").sum())
