@@ -236,129 +236,6 @@ def import_cache_bundle_bytes(compressed_bytes):
     return restored
 
 
-# Dhan intraday 5x leverage stocks (equities only, ETFs/funds excluded). Snapshot of Dhan's margin list;
-# it changes over time, so use the sidebar uploader to refresh it from a fresh copy of the Dhan table.
-LEV5_DEFAULT_TEXT = """
-360ONE 3MINDIA 63MOONS AADHARHFC AARTIDRUGS AARTIIND AARTIPHARM AAVAS ABB ABBOTINDIA ABCAPITAL ABDL ABFRL
-ABLBL ABREL ABSLAMC ACC ACE ACEVECTOR ACI ACMESOLAR ACUTAAS ADANIENSOL ADANIENT ADANIGREEN ADANIPORTS
-ADANIPOWER ADFFOODS ADOR ADVAIT ADVENZYMES AEGISLOG AEGISVOPAK AEQUS AEROFLEX AETHER AFCONS AFFLE AGARWALEYE
-AGI AGIIL AHLUCONT AIAENG AIIL AJANTPHARM AJAXENGG AJMERA AKUMS ALEMBICLTD ALGOQUANT ALIVUS ALKEM ALKYLAMINE
-ALLCARGO ALOKINDS AMAGI AMBER AMBUJACEM AMRUTANJAN ANANDRATHI ANANTRAJ ANDHRSUGAR ANGELONE ANTHEM ANUP ANURAS
-AONESTEELS APARINDS APCOTEXIND APLAPOLLO APLLTD APOLLO APOLLOHOSP APOLLOPIPE APOLLOTYRE APTUS ARDEE ARE&M
-ARFIN ARIS ARKADE ARMANFIN ARSSBL ARTEMISMED ARVIND ARVINDFASN ARVSMART ASAHIINDIA ASALCBR ASHAPURMIN ASHIANA
-ASHOKA ASHOKLEY ASIANPAINT ASKAUTOLTD ASTERDM ASTRAL ASTRAMICRO ASTRAZEN ATGL ATHERENERG ATLANTAELE ATUL
-ATULAUTO AUBANK AUGMONT AURIONPRO AUROPHARMA AURUM AVALON AVANTEL AVANTIFEED AVL AWFIS AWL AXISBANK AXISCADES
-AYE AZAD BAJAJ-AUTO BAJAJCON BAJAJELEC BAJAJFINSV BAJAJHCARE BAJAJHFL BAJAJHIND BAJAJHLDNG BAJEL BAJFINANCE
-BALAMINES BALKRISIND BALMLAWRIE BALRAMCHIN BALUFORGE BANARISUG BANCOINDIA BANDHANBNK BANKBARODA BANKINDIA
-BANSALWIRE BASF BATAINDIA BAYERCROP BBL BBOX BBTC BDL BECTORFOOD BEL BELRISE BEML BENGALASM BEPL BERGEPAINT
-BHARATCOAL BHARATFORG BHARTIARTL BHARTIHEXA BHEL BIKAJI BIOCON BIRLACORPN BLACKBUCK BLEL BLKASHYAP BLS BLSE
-BLUEDART BLUEJET BLUESTARCO BLUESTONE BOMDYEING BOROLTD BORORENEW BOSCH-HCIL BOSCHLTD BPCL BRIGADE BRITANNIA
-BSE BSOFT BUILDPRO CAMPUS CAMS CANBK CANFINHOME CANHLIFE CANTABIL CAPACITE CAPILLARY CAPLIPOINT CARBORUNIV
-CARERATING CARRARO CARTRADE CARYSIL CASTROLIND CCAVENUE CCL CDSL CEATLTD CEIGALL CELLO CEMPRO CENTRALBK CENTUM
-CENTURYPLY CERA CESC CGCL CGPOWER CHALET CHAMBLFERT CHEMPLASTS CHENNPETRO CHOICEIN CHOLAFIN CHOLAHLDNG
-CIEINDIA CIPLA CLEAN CLEANMAX CLSEL CMLL CMPDI CMRGREEN CMSINFO COALINDIA COCHINSHIP COCKERILL COFORGE COHANCE
-COLPAL CONCOR CONCORDBIO CORDELIA COROMANDEL CORONA COSMOFIRST CPPLUS CRAFTSMAN CRAMC CREDITACC CRISIL CRIZAC
-CROMPTON CSBBANK CUB CUMMINSIND CYIENT CYIENTDLM DABUR DALBHARAT DALMIASUG DAMCAPITAL DATAMATICS DATAPATTNS
-DBCORP DBL DBREALTY DCBBANK DCMSHRIRAM DCW DCXINDIA DDEVPLSTIK DECNGOLD DEEDEV DEEPA DEEPAKFERT DEEPAKNTR
-DEEPINDS DELHIVERY DEVYANI DHAMPURSUG DHANUKA DHOOTTRANS DIAMONDYD DIFFNKG DIVGIITTS DIVISLAB DIXON DLF
-DLINKINDIA DMART DODLA DOLLAR DOMS DREDGECORP DRREDDY DYNAMATECH EASEMYTRIP EBGNG ECLERX EDELWEISS EFCIL
-EICHERMOT EIDPARRY EIEL EIHOTEL EIMCOELECO EKC ELANTAS ELECON ELECTCAST ELEVATE ELGIEQUIP ELLEN EMAMILTD EMBDL
-EMCURE EMIL EMMVEE EMSLIMITED ENDURANCE ENGINERSIN ENRIN ENTERO EPACK EPACKPEB EPIGRAL EPL EQUITASBNK ERIS
-ESABINDIA ESCORTS ETERNAL ETHOSLTD EUREKAFORB EVEREADY EVONILE EXIDEIND EXPLEOSOL FACT FCL FDC FEDERALBNK
-FEDFINA FIEMIND FILATEX FINCABLES FINEORG FINPIPE FIRSTCRY FIVESTAR FLAIR FLUOROCHEM FMGOETZE FORCEMOT FORTIS
-FOSECOIND FRACTAL FSL FUSION GABRIEL GAEL GAIL GAJA GALAPREC GALAXYSURF GALLANTT GANDHAR GANECOS GANESHHOU
-GARFIBRES GARUDA GATEWAY GCSL GENUSPOWER GEOJITFSL GESHIP GHCL GHCLTEXTIL GICRE GILLETTE GIPCL GKENERGY GKSL
-GLAND GLASSWALL GLAXO GLENMARK GLOBUSSPR GMBREW GMDCLTD GMMPFAUDLR GMRAIRPORT GMRP&UI GNA GNFC GOCLCORP
-GOCOLORS GODAVARIB GODFRYPHLP GODIGIT GODREJAGRO GODREJCP GODREJIND GODREJPROP GOKEX GOKULAGRO GOLDIAM
-GOODLUCK GOPAL GPIL GPPL GRANULES GRAPHITE GRASIM GRAUWEIL GRAVITA GREAVESCOT GREENLAM GREENPANEL GREENPLY
-GREENPOWER GRINDWELL GRINFRA GRMOVER GROWW GRSE GRWRHITECH GSFC GSPCROP GUFICBIO GUJALKALI GUJENERGY GUJTHEM
-GULFOILLUB GVPIL GVT&D HAL HAPPSTMNDS HAPPYFORGE HARIOMPIPE HARSHA HATHWAY HATSUN HAVELLS HAWKINCOOK HBLENGINE
-HCC HCG HCLTECH HDBFS HDFCAMC HDFCBANK HDFCLIFE HEGAM HEIDELBERG HEMIPROP HERITGFOOD HEROMOTOCO HEXT HGINFRA
-HIKAL HINDALCO HINDCOPPER HINDOILEXP HINDPETRO HINDUNILVR HINDZINC HITECH HNDFDS HOMEFIRST HONASA HONAUT
-HORIZONIND HPL HSCL HUDCO HUHTAMAKI HYUNDAI IBULLSLTD ICICIAMC ICICIBANK ICICIGI ICICILIFE ICIL ICRA IDBI IDEA
-IDEAFORGE IDFCFIRSTB IEX IFBIND IFCI IGARASHI IGIL IGL IGPL IIFL IIFLCAPS IKS IMAGICAA IMFA INA INDGN INDHOTEL
-INDIACEM INDIAMART INDIANB INDIANHUME INDIASHLTR INDIGO INDIGOPNTS INDIQUBE INDNIPPON INDOBORAX INDOCO INDOMIM
-INDRAMEDCO INDUSINDBK INDUSTOWER INFY INGERRAND INNOVACAP INOXGREEN INOXINDIA INOXWIND INTELLECT INTERARCH IOB
-IOC IOLCP IONEXCHANG IPCALAB IPL IRB IRCON IRCTC IREDA IRFC ISGEC ITC ITCHOTELS ITDC ITI IVALUE IXIGO J&KBANK
-JAGRAN JAGSNPHARM JAIBALAJI JAICORPLTD JAINREC JAMNAAUTO JASH JAYNECOIND JBMA JGCHEM JINDALSAW JINDALSTEL
-JINDRILL JINDWORLD JIOFIN JISLJALEQS JKCEMENT JKIL JKLAKSHMI JKPAPER JKTYRE JLHL JMFINANCIL JNPR JPL JPPOWER
-JSFB JSL JSLL JSWCEMENT JSWDULUX JSWENERGY JSWHL JSWINFRA JSWSTEEL JTEKTINDIA JUBLFOOD JUBLINGREA JUBLPHARMA
-JUNIPER JUSTDIAL JWL JYOTHYLAB JYOTICNC KAJARIACER KALAMANDIR KALPATARU KALYANKJIL KAMAHOLD KANOHAR KANSAINER
-KARURVYSYA KAYNES KCP KDDL KEC KEI KENNAMET KFINTECH KHAZANCHI KIMS KINGFA KIOCL KIRIINDUS KIRLFER KIRLOSBROS
-KIRLOSENG KIRLOSIND KIRLPNU KISSHT KITEX KLBRENG-B KMCSHIL KMEW KNACK KNRCON KOLTEPATIL KOTAKBANK KOVAI
-KPIGREEN KPIL KPITTECH KPL KPRMILL KRBL KRISHANA KRISHNADEF KRN KROSS KRSNAA KSB KSCL KSHINTL KSL KTKBANK
-KUSUMGAR KWIL LALITHAA LALPATHLAB LANDMARK LAOPALA LASERPOWER LATENTVIEW LAURUSLABS LCL LEAPIND LEMONTREE
-LENSKART LGBBROSLTD LGEINDIA LICHSGFIN LICI LINCOLN LINDEINDIA LLOYDSENGG LLOYDSENT LLOYDSME LMW LODHA LT LTF
-LTFOODS LTM LTTS LUMAXIND LUMAXTECH LUMINO LUPIN LUXIND LXCHEM M&M M&MFIN MAHABANK MAHLIFE MAHLOG MAHSCOOTER
-MAHSEAMLES MAITHANALL MANAKCOAT MANALIPETC MANAPPURAM MANGLMCEM MANINDS MANINFRA MANIPALHOS MANKIND MANORAMA
-MANYAVAR MAPMYINDIA MARICO MARINE MARKSANS MARUTI MASFIN MASTEK MAXESTATES MAXHEALTH MAYURUNIQ MAZDOCK MBAPL
-MBEL MCX MEDANTA MEDIASSIST MEDPLUS MEESHO METROBRAND METROPOLIS MFSL MGL MHRIL MIDHANI MINDACORP MMTC
-MOBIKWIK MOIL MOL MOLBIO MOLDTKPAC MONARCH MONEYVIEW MONTECARLO MOSCHIP MOTHERSON MOTILALOFS MOTISONS MPHASIS
-MPIMANIPAL MPSLTD MRF MRPL MSTCLTD MSUMI MTNL MUFIN MUKANDLTD MUTHOOTFIN MUTHOOTMF MVELECTRO NAM-INDIA
-NATCOPHARM NATIONALUM NAUKRI NAVA NAVINFLUOR NAVKARCORP NAVNETEDUL NAZARA NBCC NCC NELCO NEOGEN NEPHROPLUS
-NESCO NESTLEIND NETWEB NETWORK18 NEULANDLAB NEWGEN NFL NH NHPC NIACL NIITMTS NILKAMAL NIRLON NITCO NITINSPIN
-NIVABUPA NLCINDIA NMDC NOCIL NORTHARC NPST NRBBEARING NSDL NSE NSLNISP NTPC NTPCGREEN NUVAMA NUVOCO NYKAA
-OBEROIRLTY OFSS OIL OLAELEC OLECTRA ONEPOINT ONESOURCE ONGC OPTIEMUS ORCHPHARMA ORIENTCEM ORIENTELEC ORIENTHOT
-ORISSAMINE ORKLAINDIA OSWALPUMPS PACEDIGITK PAGEIND PAISALO PANAMAPET PARADEEP PARAGMILK PARAS PARKHOSPS
-PARKHOTELS PATANJALI PATELENG PAYTM PCBL PCJEWELLER PDSL PENIND PERNIASPOP PERSISTENT PETRONET PFC PFIZER
-PFOCUS PFS PGEL PGHH PGHL PGIL PHOENIXLTD PICCADIL PIDILITIND PIIND PILANIINVS PINELABS PIRAMALFIN PITTIENG
-PIXTRANS PNB PNBGILTS PNBHOUSING PNCINFRA PNGJL PNGSREVA POCL POLICYBZR POLYCAB POLYMED POLYPLEX POONAWALLA
-POWERGRID POWERICA POWERINDIA POWERMECH PPLPHARMA PRAJIND PRAKASH PRECWIRE PREMEXPLN PREMIERENE PRESTIGE
-PRICOLLTD PRINCEPIPE PRIVISCL PROTEAN PRSMJOHNSN PRUDENT PSB PSPPROJECT PTC PTCIL PURVA PVRINOX PWL QPOWER
-QUESS RACLGEAR RADICO RAILTEL RAIN RAINBOW RAJRATAN RALLIS RAMCOCEM RAMCOIND RAMRAT RANEHOLDIN RATEGAIN
-RATNAMANI RATNAVEER RAYMOND RAYMONDLSL RAYMONDREL RBA RBLBANK RCF RECLTD REDINGTON REDTAPE REFEX RELAXO
-RELIANCE RELIGARE RENTOMOJO RENUKA REPCOHOME RESPONIND RHIM RIIL RISHABH RITES RKFORGE RML ROLEXRINGS ROSSARI
-ROSSTECH ROUTE RPEL RPGLIFE RPOWER RPTECH RRKABEL RSL RSYSTEMS RTNINDIA RTNPOWER RUBICON RUNWALENTR RUSTOMJEE
-RVNL SAATVIKGL SAFARI SAGILITY SAIL SAILIFE SAIPARENT SAKSOFT SAMBHV SAMHI SAMMAANCAP SANATHAN SANDHAR SANDUMA
-SANGAMIND SANGHVIMOV SANOFI SANOFICONR SANSERA SANSTAR SAPPHIRE SARDAEN SAREGAMA SATIN SBC SBCL SBFC SBICARD
-SBIFUNDS SBILIFE SBIN SCHAEFFLER SCHNEIDER SCI SDBL SEAMECLTD SEDEMAC SEIL SENCO SENORES SERVOTECH SETL SFL
-SGFIN SGMART SHADOWFAX SHAILY SHAKTIPUMP SHANKESH SHANTIGEAR SHANTIGOLD SHARDACROP SHARDAMOTR SHAREINDIA
-SHILCTECH SHILPAMED SHIPROCKET SHK SHOPERSTOP SHREECEM SHREEJISPG SHRINGARMS SHRIPISTON SHRIRAMFIN SHRIRAMPPS
-SHYAMMETL SIEMENS SIGNATURE SINDHUTRAD SIRCA SIS SIYSIL SJS SJVN SKFINDIA SKFINDUS SKIPPER SKYGOLD SKYWAYS
-SMARTWORKS SMCGLOBAL SMLMAH SMSPHARMA SOBHA SOLARA SOLARINDS SOMANYCERA SONACOMS SONATSOFTW SOTL SOUTHBANK
-SPAL SPANDANA SPARC SPIC SPLPETRO SPMLINFRA SPORTKING SRF SSRETAIL SSWL STAR STARCEMENT STARHEALTH STEAMHOUSE
-STEELCAS STEELXIND STOVEKRAFT STUDDS STYL STYLAMIND STYLEBAAZA STYRENIX SUBROS SUDARSCHEM SUDEEPPHRM SULA
-SUMICHEM SUNDARMFIN SUNDRMFAST SUNFLAG SUNPHARMA SUNTECK SUNTV SUPRAJIT SUPREMEIND SUPRIYA SURYAROSNI SURYODAY
-SUVEN SUZLON SWANCORP SWARAJENG SWIGGY SWSOLAR SYMBIOTEC SYMPHONY SYNCOMF SYNGENE SYRMA TAJGVK TALBROAUTO
-TANLA TARC TARIL TARSONS TASTYBITE TATACAP TATACHEM TATACOMM TATACONSUM TATAELXSI TATAINVEST TATAPOWER
-TATASTEEL TATATECH TATVA TBOTEK TCI TCPLPACK TCS TDPOWERSYS TEAMLEASE TECHM TECHNOCRAF TECHNOE TEGA TEJASNET
-TEMPSENS TENNIND TEXRAIL TFCILTD THANGAMAYL THELEELA THERMAX THOMASCOOK THYROCARE TI TIIL TIINDIA TIMETECHNO
-TIMEX TIMKEN TINNARUBR TIPSMUSIC TIRUMALCHM TITAGARH TITAN TMB TMCV TMPV TORNTPHARM TORNTPOWER TRANSRAILL
-TRAVELFOOD TRENT TRIDENT TRITURBINE TRIVENI TRUALT TSFINV TTKPRESTIG TTML TVSHLTD TVSMOTOR TVSSCS TVSSRICHAK
-UBL UCOBANK UDS UFLEX UGROCAP UJJIVANSFB ULTRACEMCO UNICHEMLAB UNIMECH UNIONBANK UNIPARTS UNITDSPR UNIVCABLES
-UNOMINDA UPL URBANCO USHAMART UTIAMC UTKARSHBNK UTLSOLAR V2RETAIL VADILALIND VAIBHAVGBL VAML VARMORA VARROC
-VBL VEDL VEDPOWER VEEDOL VENKEYS VENTIVE VENUSPIPES VESUVIUS VGUARD VIJAYA VIKRAMSOLR VIKRAN VIMTALABS
-VINATIORGA VINCOFE VIPIND VISHNU VIYASH VMART VMM VOGL VOLTAMP VOLTAS VRLLOG VSSL VSTIND VSTTILLERS VTL
-WAAREEENER WAAREERTL WABAG WAKEFIT WELCORP WELENT WELSPLSOL WELSPUNLIV WENDT WESTLIFE WEWORK WHEELS WHIRLPOOL
-WINDLAS WINDMACHIN WIPRO WOCKPHARMA WONDERLA WPIL WSTCSTPAPR XPROINDIA YASHO YATHARTH YESBANK ZEEL ZENSARTECH
-ZENTEC ZFCVINDIA ZOTA ZYDUSLIFE ZYDUSWELL
-"""
-LEV5_FILE = os.path.join(CACHE_ROOT, "lev5_symbols.txt")
-LEV5_LABEL = "5x Leverage Stocks (Dhan Intraday)"
-
-
-def parse_leverage_table(text):
-    """Accepts a copy-paste of Dhan's margin table (tab separated) and returns the 5x intraday equity symbols."""
-    out = []
-    for ln in text.splitlines():
-        p = ln.split("\t")
-        if len(p) >= 4 and p[0].strip().isdigit():
-            if p[3].replace(" ", "").lower() == "5x" and p[2].strip().upper().startswith("INE"):
-                out.append(p[1].strip().upper())
-    return sorted(set(out))
-
-
-def load_lev5_symbols():
-    try:
-        with open(LEV5_FILE) as f:
-            s = [x.strip() for x in f.read().split() if x.strip()]
-        if s:
-            return s
-    except Exception:
-        pass
-    return LEV5_DEFAULT_TEXT.split()
-
-
 # -------------------------------------------------------------
 # DHAN 5x INTRADAY LEVERAGE LIST (snapshot from Dhan's margin list, 2026-11-29)
 # Upload a fresh copy of Dhan's list from the sidebar to update it.
@@ -593,10 +470,10 @@ def fetch_nse_symbol_list(universe_choice):
 
 def get_mapped_universe(universe_choice, include_etfs=False):
     dhan_map = get_dhan_scrip_master()
-    if universe_choice == LEV5_LABEL:
+    if universe_choice == UNIVERSE_5X:
         stocks, etfs = load_leverage_lists()
         syms = stocks + (etfs if include_etfs else [])
-        return [(s, dhan_map[s]) for s in syms if s in dhan_map]
+        return [(sym, dhan_map[sym]) for sym in syms if sym in dhan_map]
     nse_syms = fetch_nse_symbol_list(universe_choice)
 
     if nse_syms:
@@ -805,9 +682,12 @@ def build_125m_bars(df_25):
 # -------------------------------------------------------------
 def extract_all_valid_dz_patterns(df, min_price=60.0, base_ratio_max=0.40,
                                   leg_ratio_min=0.65, bo_pct=0.01, min_move_pct=7.0,
-                                  gap_up_pct=0.015, allow_pause=True, is_intraday=False):
+                                  gap_up_pct=0.015, allow_pause=True, is_intraday=False, side="long"):
+    """side='long' finds demand zones (rally-base-rally...), side='short' finds supply zones (the mirror image:
+    big-body leg-in, small base, then bearish / gap-down leg-out(s) closing below the base)."""
     if df is None or len(df) < 5:
         return []
+    short = (side == "short")
 
     o = df['Open'].to_numpy(dtype=float)
     h = df['High'].to_numpy(dtype=float)
@@ -824,9 +704,12 @@ def extract_all_valid_dz_patterns(df, min_price=60.0, base_ratio_max=0.40,
         prev_close[1:] = c[:-1]
         is_leg_in = ratio > leg_ratio_min
         is_base = ratio < base_ratio_max
-        is_bull = c > o
-        std_lo = is_bull & (ratio > leg_ratio_min)
-        gap_lo = is_bull & ~np.isnan(prev_close) & (o >= prev_close * (1.0 + gap_up_pct))
+        is_dir = (c < o) if short else (c > o)      # leg-out direction: bearish for supply, bullish for demand
+        std_lo = is_dir & (ratio > leg_ratio_min)
+        if short:
+            gap_lo = is_dir & ~np.isnan(prev_close) & (o <= prev_close * (1.0 - gap_up_pct))
+        else:
+            gap_lo = is_dir & ~np.isnan(prev_close) & (o >= prev_close * (1.0 + gap_up_pct))
     is_lo = std_lo | gap_lo
 
     one = np.zeros(n, dtype=bool)
@@ -845,15 +728,22 @@ def extract_all_valid_dz_patterns(df, min_price=60.0, base_ratio_max=0.40,
 
         if one[i]:
             legin_range = rng[i - 2]
-            base_high = h[i - 1]
-            proximal = max(o[i - 1], c[i - 1])
-            distal = l[i - 1]
+            base_edge = l[i - 1] if short else h[i - 1]          # base extreme the leg-out must break
+            if short:
+                proximal, distal = min(o[i - 1], c[i - 1]), h[i - 1]
+            else:
+                proximal, distal = max(o[i - 1], c[i - 1]), l[i - 1]
             two_base = False
         else:
             legin_range = rng[i - 3]
-            base_high = max(h[i - 1], h[i - 2])
-            proximal = max(o[i - 1], c[i - 1], o[i - 2], c[i - 2])
-            distal = min(l[i - 1], l[i - 2])
+            if short:
+                base_edge = min(l[i - 1], l[i - 2])
+                proximal = min(o[i - 1], c[i - 1], o[i - 2], c[i - 2])
+                distal = max(h[i - 1], h[i - 2])
+            else:
+                base_edge = max(h[i - 1], h[i - 2])
+                proximal = max(o[i - 1], c[i - 1], o[i - 2], c[i - 2])
+                distal = min(l[i - 1], l[i - 2])
             two_base = True
 
         effective_legout_range = (
@@ -861,7 +751,10 @@ def extract_all_valid_dz_patterns(df, min_price=60.0, base_ratio_max=0.40,
         )
         if legin_range < 0.5 * effective_legout_range:
             continue
-        if c[i] < (base_high * (1.0 + bo_pct)):
+        if short:
+            if c[i] > (base_edge * (1.0 - bo_pct)):
+                continue
+        elif c[i] < (base_edge * (1.0 + bo_pct)):
             continue
 
         curr = i
@@ -884,7 +777,7 @@ def extract_all_valid_dz_patterns(df, min_price=60.0, base_ratio_max=0.40,
             else:
                 break
 
-        pct_move = ((c[curr] - base_close) / base_close) * 100.0
+        pct_move = (((base_close - c[curr]) if short else (c[curr] - base_close)) / base_close) * 100.0
         if pct_move < min_move_pct:
             continue
         if proximal <= min_price:
@@ -894,7 +787,7 @@ def extract_all_valid_dz_patterns(df, min_price=60.0, base_ratio_max=0.40,
         if pause_used:
             tags.append("incl. pause")
         if gap_used:
-            tags.append("gap-up")
+            tags.append("gap-down" if short else "gap-up")
         legout_label = f"{total_legouts} ({', '.join(tags)})" if tags else str(total_legouts)
 
         if two_base:
@@ -911,7 +804,8 @@ def extract_all_valid_dz_patterns(df, min_price=60.0, base_ratio_max=0.40,
             "proximal": float(proximal),
             "distal": float(distal),
             "legout_candles": legout_label,
-            "pct_move": round(pct_move, 2)
+            "pct_move": round(pct_move, 2),
+            "side": side
         })
 
     return patterns
@@ -991,7 +885,7 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
                                   risk_per_trade, exit_strategy_choice,
                                   min_price, base_ratio_max, leg_ratio_min,
                                   bo_pct, min_move_pct, gap_up_pct,
-                                  buffer_pct, allow_pause, zone_width_thr_pct=2.0, entry_before_1230=False):
+                                  buffer_pct, allow_pause, zone_width_thr_pct=2.0, entry_before_1230=False, include_shorts=False):
     dynamic_rr = exit_strategy_choice.startswith("Zone-width RR")
     is_eod_exit = (exit_strategy_choice == "1:2 or Exit at End of Day"
                    or (dynamic_rr and exit_strategy_choice.endswith("End of Day")))
@@ -1012,54 +906,72 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
     if df_tf is None or len(df_tf) < 5:
         return [], any_api_call
 
-    patterns = extract_all_valid_dz_patterns(
-        df_tf, min_price, base_ratio_max, leg_ratio_min, bo_pct,
-        min_move_pct, gap_up_pct, allow_pause, is_intraday=is_intra
-    )
-    if not patterns:
+    all_patterns = []
+    for sd in (["long", "short"] if include_shorts else ["long"]):
+        all_patterns.extend(extract_all_valid_dz_patterns(
+            df_tf, min_price, base_ratio_max, leg_ratio_min, bo_pct,
+            min_move_pct, gap_up_pct, allow_pause, is_intraday=is_intra, side=sd))
+    if not all_patterns:
         return [], any_api_call
 
+    # Shorts are evaluated by mirroring prices (x -1) so ONE entry/exit engine serves both sides:
+    # a short's "High >= trigger" becomes "-High <= -trigger", its stop/target mirror the same way, and
+    # (exit - entry) in mirrored prices is exactly the short's profit.
     n = len(df_tf)
     tf_h = df_tf['High'].to_numpy(dtype=float)
     tf_l = df_tf['Low'].to_numpy(dtype=float)
     tf_c = df_tf['Close'].to_numpy(dtype=float)
+    tfa = {1.0: (tf_l, tf_h, tf_c), -1.0: (-tf_h, -tf_l, -tf_c)}   # (low, high, close) in mirrored space
     tf_idx = df_tf.index
     tf_day = tf_idx.normalize().asi8
     fmt_tf = "%Y-%m-%d %H:%M" if is_intra else "%Y-%m-%d"
-    last_close = float(tf_c[-1])
 
     m5_loaded = False
     has5 = False
-    l5 = h5 = c5 = idx5 = day5 = None
+    m5a = None
+    idx5 = day5 = None
     trades_found = []
 
-    for p in patterns:
+    for p in all_patterns:
         i = p["first_legout_idx"]
         last = p["last_legout_idx"]  # the zone only becomes valid once its LAST leg-out candle has closed
         if last + 1 >= n:
             continue
 
-        proximal, distal = p["proximal"], p["distal"]
-        sl_price = distal * 0.99  # SL is 1% below Distal line
-        risk_per_share = proximal - sl_price
+        is_short = p["side"] == "short"
+        sign = -1.0 if is_short else 1.0
+        tf_lo, tf_hi, tf_cl = tfa[sign]
+
+        proximal_r, distal_r = p["proximal"], p["distal"]
+        if is_short:
+            sl_r = distal_r * 1.01        # SL is 1% above Distal line
+            risk_per_share = sl_r - proximal_r
+            tripwire_r = proximal_r * (1.0 - buffer_pct)
+        else:
+            sl_r = distal_r * 0.99        # SL is 1% below Distal line
+            risk_per_share = proximal_r - sl_r
+            tripwire_r = proximal_r * (1.0 + buffer_pct)
         if risk_per_share <= 0:
             continue
-        width_pct = (proximal - distal) / proximal * 100.0
+        width_pct = abs(distal_r - proximal_r) / proximal_r * 100.0
         if dynamic_rr:
             rr_ratio = 3 if width_pct < zone_width_thr_pct else 2
-        target_price = proximal + (rr_ratio * risk_per_share)
-        tripwire = proximal * (1.0 + buffer_pct)
+        target_r = proximal_r + sign * rr_ratio * risk_per_share
+
+        # mirrored-space values (identical to the real ones for longs)
+        proximal, distal = sign * proximal_r, sign * distal_r
+        sl_price, target_price, tripwire = sign * sl_r, sign * target_r, sign * tripwire_r
 
         # Same rule as the live scanner: a zone that was touched/broken while still forming is not a valid zone
-        if last > i and ((tf_c[i + 1:last + 1] < distal).any() or (tf_l[i + 1:last + 1] <= tripwire).any()):
+        if last > i and ((tf_cl[i + 1:last + 1] < distal).any() or (tf_lo[i + 1:last + 1] <= tripwire).any()):
             continue
 
         # Entries are only possible AFTER the leg-out sequence is complete (no look-ahead into the move that
         # confirms the zone)
-        t = _first_true(tf_l <= tripwire, last + 1)
+        t = _first_true(tf_lo <= tripwire, last + 1)
         if t < 0:
             continue
-        d = _first_true(tf_c < distal, last + 1)
+        d = _first_true(tf_cl < distal, last + 1)
         if 0 <= d < t:
             continue  # zone destroyed before it was ever touched
 
@@ -1076,9 +988,10 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
             m5_loaded = True
             if df5 is not None and not df5.empty:
                 has5 = True
-                l5 = df5['Low'].to_numpy(dtype=float)
-                h5 = df5['High'].to_numpy(dtype=float)
-                c5 = df5['Close'].to_numpy(dtype=float)
+                l5r = df5['Low'].to_numpy(dtype=float)
+                h5r = df5['High'].to_numpy(dtype=float)
+                c5r = df5['Close'].to_numpy(dtype=float)
+                m5a = {1.0: (l5r, h5r, c5r), -1.0: (-h5r, -l5r, -c5r)}
                 idx5 = df5.index
                 day5 = idx5.normalize().asi8
 
@@ -1088,10 +1001,11 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
         exact_entry_ts = trigger_bar_ts
         outcome = "Open (Active)"
         exit_ts_str = "-"
-        exit_price = last_close
+        exit_price = float(tf_cl[-1])
         fill_src = f"{'125m' if is_intra else 'Daily'} bars (no 5m data)"
 
         if has5:
+            l5, h5, c5 = m5a[sign]
             earliest = trigger_bar_ts if is_intra else pd.Timestamp(trigger_date_only).tz_localize(IST)
             s5 = int(idx5.searchsorted(earliest, side="left"))
             e = _first_true(l5 <= tripwire, s5)
@@ -1139,7 +1053,7 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
             if cutoff is not None and (trigger_bar_ts.hour * 60 + trigger_bar_ts.minute) >= cutoff:
                 continue
             end_i = int(np.searchsorted(tf_day, tf_day[t], side="right")) if is_eod_exit else n
-            kind, k = _scan_exit(tf_l, tf_h, sl_price, target_price, t, end_i, skip_first_tp=True)
+            kind, k = _scan_exit(tf_lo, tf_hi, sl_price, target_price, t, end_i, skip_first_tp=True)
             if kind == "SL":
                 outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
                 exit_ts_str = tf_idx[k].strftime(fmt_tf)
@@ -1148,29 +1062,30 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
                 exit_price = target_price
                 exit_ts_str = tf_idx[k].strftime(fmt_tf)
             elif is_eod_exit and end_i > t:
-                exit_price = float(tf_c[end_i - 1])
+                exit_price = float(tf_cl[end_i - 1])
                 exit_ts_str = tf_idx[end_i - 1].strftime(fmt_tf)
                 outcome = "Successful (EOD Close Profit)" if exit_price > proximal else "Unsuccessful (EOD Close Loss)"
 
         qty = max(1, int(risk_per_trade / risk_per_share))
-        pnl = qty * (exit_price - proximal)
+        pnl = qty * (exit_price - proximal)           # mirrored space: correct for both longs and shorts
 
         trades_found.append({
             "Symbol": f"NSE:{symbol}",
+            "Side": "Short" if is_short else "Long",
             "Timeframe": timeframe,
             "Exit Strategy": exit_strategy_choice,
             "Base Date": p["base_date"],
             "Entry Timestamp": exact_entry_ts.strftime("%Y-%m-%d %H:%M"),
-            "Entry (Proximal)": round(proximal, 2),
-            "Distal": round(distal, 2),
-            "SL (Distal - 1%)": round(sl_price, 2),
+            "Entry (Proximal)": round(proximal_r, 2),
+            "Distal": round(distal_r, 2),
+            "Stop Loss": round(sl_r, 2),
             "Zone Width %": round(width_pct, 2),
             "RR": f"1:{rr_ratio}",
-            "Target": round(target_price, 2),
+            "Target": round(target_r, 2),
             "Qty": qty,
             "Status": outcome,
             "Exit Timestamp": exit_ts_str,
-            "Exit Price": round(exit_price, 2),
+            "Exit Price": round(sign * exit_price, 2),
             "Net P&L (₹)": round(pnl, 2),
             "Fill Source": fill_src
         })
@@ -1257,7 +1172,7 @@ UNIVERSE_OPTIONS = [
     "Nifty 200",
     "Nifty 500",
     "All Nifty Stocks (Incl. Outside Nifty 500, CMP > ₹100)",
-    LEV5_LABEL
+    UNIVERSE_5X
 ]
 selected_universe = st.sidebar.selectbox(
     "Select Stock Universe", UNIVERSE_OPTIONS, index=1,
@@ -1271,35 +1186,24 @@ min_cmp = st.sidebar.number_input(
 )
 
 include_etfs = False
-if selected_universe == LEV5_LABEL:
+if selected_universe == UNIVERSE_5X:
     include_etfs = st.sidebar.checkbox("Include ETFs / funds with 5x", value=False,
                                        help="Off = only company stocks (INE ISINs). On = also ETFs such as NIFTYBEES.")
+    lev_up = st.sidebar.file_uploader("Update 5x list (paste Dhan's table into a .txt)", type=["txt", "tsv"], key="lev_up")
+    if lev_up is not None and st.sidebar.button("Save uploaded 5x list", use_container_width=True):
+        new_st, new_etf = parse_leverage_list(lev_up.read().decode("utf-8", errors="ignore"))
+        if len(new_st) >= 50:
+            os.makedirs(CACHE_ROOT, exist_ok=True)
+            with open(LEVERAGE_FILE, "w") as f:
+                json.dump({"stocks": new_st, "etfs": new_etf}, f)
+            st.sidebar.success(f"Saved {len(new_st)} stocks + {len(new_etf)} ETFs.")
+            st.rerun()
+        else:
+            st.sidebar.error("Could not find 5x rows in that file.")
 
 mapped_stocks = get_mapped_universe(selected_universe, include_etfs)
 total_available = len(mapped_stocks)
 st.sidebar.caption(f"Loaded **{total_available}** mapped NSE_EQ stocks in `{selected_universe}`.")
-
-if selected_universe == LEV5_LABEL:
-    _st5, _etf5 = load_leverage_lists()
-    _all5 = _st5 + (_etf5 if include_etfs else [])
-    _unmapped = len(_all5) - total_available
-    if _unmapped > 0:
-        st.sidebar.caption(f"{_unmapped} of {len(_all5)} listed symbols have no NSE_EQ match in Dhan's scrip master and are skipped.")
-    with st.sidebar.expander("Refresh 5x list from Dhan"):
-        st.caption("Copy the full table from Dhan's margin/leverage page and paste it here (or upload it as .txt/.tsv).")
-        pasted = st.text_area("Paste Dhan table", height=100, label_visibility="collapsed")
-        up_lev = st.file_uploader("or upload .txt/.tsv", type=["txt", "csv", "tsv"], key="lev5_up")
-        if st.button("Save 5x list", use_container_width=True):
-            txt = pasted or (up_lev.read().decode("utf-8", errors="ignore") if up_lev else "")
-            new_st, new_etf = parse_leverage_list(txt)
-            if len(new_st) < 50:
-                st.error("Could not find a valid 5x list in that text (need the tab-separated Dhan table).")
-            else:
-                os.makedirs(CACHE_ROOT, exist_ok=True)
-                with open(LEVERAGE_FILE, "w") as f:
-                    json.dump({"stocks": new_st, "etfs": new_etf}, f)
-                st.success(f"Saved {len(new_st)} 5x stocks + {len(new_etf)} ETFs.")
-                st.rerun()
 
 max_stocks = st.sidebar.slider(
     "Max Stocks to Process",
@@ -1527,6 +1431,10 @@ with tab_bt:
         zone_thr = st.number_input("Zone width threshold % (Zone-width RR)", min_value=0.1, value=2.0, step=0.25)
         entry_before_1230 = st.checkbox("125m: entries before 12:30 PM only", value=False,
                                         help="Only for the 125-Min timeframe. Skips zones whose first touch (5-min fill) happens at or after 12:30 PM IST.")
+        include_shorts = st.checkbox("Also backtest SHORTS (supply zones)", value=False,
+                                     help="Adds supply zones: big-body leg-in, small base, then bearish / gap-down leg-out(s). "
+                                          "Short entry = price rising back to the zone's proximal line (lower edge of the base body); "
+                                          "SL = Distal (base high) + 1%; target = RR x risk below entry. Short P&L is added to the totals.")
 
     d_col1, d_col2, d_col3 = st.columns([1.2, 1.2, 1.6])
     today_dt = get_ist_now().date()
@@ -1575,7 +1483,7 @@ with tab_bt:
                         leg_ratio_min=leg_body_pct / 100.0, bo_pct=bt_bo, min_move_pct=bt_move,
                         gap_up_pct=gap_up_min_pct / 100.0, buffer_pct=test_buffer_pct / 100.0,
                         allow_pause=allow_pause_candle, zone_width_thr_pct=zone_thr,
-                        entry_before_1230=entry_before_1230)
+                        entry_before_1230=entry_before_1230, include_shorts=include_shorts)
                     return sym, called, trades, None
                 except Exception as e:
                     return sym, False, [], f"{sym}: {e}"
@@ -1623,6 +1531,18 @@ with tab_bt:
         s4.markdown(f'<div class="metric-box"><div class="metric-val">{open_trades}</div><div class="metric-lbl">Still Open</div></div>', unsafe_allow_html=True)
         s5.markdown(f'<div class="metric-box"><div class="metric-val {pnl_class}">₹{total_pnl:,.2f}</div><div class="metric-lbl">Total Profit / Loss</div></div>', unsafe_allow_html=True)
 
+        if "Side" in df_bt.columns and df_bt["Side"].nunique() > 1:
+            rows = []
+            for sd, g in df_bt.groupby("Side"):
+                w = int(g["Status"].str.contains("Successful").sum())
+                lo = int(g["Status"].str.contains("Unsuccessful").sum())
+                rows.append({"Side": sd, "Trades": len(g), "Successful": w, "Unsuccessful": lo,
+                             "Still Open": len(g) - w - lo,
+                             "Win rate % (closed)": round(100.0 * w / (w + lo), 1) if (w + lo) else 0.0,
+                             "Net P&L (₹)": round(float(g["Net P&L (₹)"].sum()), 2)})
+            st.markdown("#### Long vs Short")
+            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
         if "Fill Source" in df_bt.columns:
             n_fb = int(df_bt["Fill Source"].str.contains("no 5m data").sum())
             if n_fb:
@@ -1636,7 +1556,7 @@ with tab_bt:
         bt_cfg = {
             "Entry (Proximal)": st.column_config.NumberColumn("Entry (₹)", format="%.2f"),
             "Distal": st.column_config.NumberColumn("Distal (₹)", format="%.2f"),
-            "SL (Distal - 1%)": st.column_config.NumberColumn("SL (₹)", format="%.2f"),
+            "Stop Loss": st.column_config.NumberColumn("SL (₹)", format="%.2f"),
             "Target": st.column_config.NumberColumn("Target (₹)", format="%.2f"),
             "Zone Width %": st.column_config.NumberColumn("Zone Width (%)", format="%.2f"),
             "Exit Price": st.column_config.NumberColumn("Exit (₹)", format="%.2f"),
