@@ -700,8 +700,10 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
                                   risk_per_trade, exit_strategy_choice,
                                   min_price, base_ratio_max, leg_ratio_min,
                                   bo_pct, min_move_pct, gap_up_pct,
-                                  buffer_pct, allow_pause):
-    is_eod_exit = (exit_strategy_choice == "1:2 or Exit at End of Day")
+                                  buffer_pct, allow_pause, zone_width_thr_pct=2.0):
+    dynamic_rr = exit_strategy_choice.startswith("Zone-width RR")
+    is_eod_exit = (exit_strategy_choice == "1:2 or Exit at End of Day"
+                   or (dynamic_rr and exit_strategy_choice.endswith("End of Day")))
     rr_ratio = 1 if exit_strategy_choice == "1:1 Target" else 2
     any_api_call = False
 
@@ -750,6 +752,9 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
         risk_per_share = proximal - sl_price
         if risk_per_share <= 0:
             continue
+        width_pct = (proximal - distal) / proximal * 100.0
+        if dynamic_rr:
+            rr_ratio = 3 if width_pct < zone_width_thr_pct else 2
         target_price = proximal + (rr_ratio * risk_per_share)
         tripwire = proximal * (1.0 + buffer_pct)
 
@@ -804,7 +809,7 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
                         outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
                         exit_ts_str = idx5[k].strftime("%Y-%m-%d %H:%M")
                     elif kind == "TP":
-                        outcome, exit_price = "Successful (1:2 Target)", target_price
+                        outcome, exit_price = f"Successful (1:{rr_ratio} Target)", target_price
                         exit_ts_str = idx5[k].strftime("%Y-%m-%d %H:%M")
                     else:
                         last_i = day_end - 1
@@ -832,7 +837,7 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
                 outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
                 exit_ts_str = tf_idx[k].strftime(fmt_tf)
             elif kind == "TP":
-                outcome = "Successful (1:2 Target)" if is_eod_exit else f"Successful (1:{rr_ratio} Target)"
+                outcome = f"Successful (1:{rr_ratio} Target)"
                 exit_price = target_price
                 exit_ts_str = tf_idx[k].strftime(fmt_tf)
             elif is_eod_exit and end_i > t:
@@ -852,6 +857,8 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
             "Entry (Proximal)": round(proximal, 2),
             "Distal": round(distal, 2),
             "SL (Distal - 1%)": round(sl_price, 2),
+            "Zone Width %": round(width_pct, 2),
+            "RR": f"1:{rr_ratio}",
             "Target": round(target_price, 2),
             "Qty": qty,
             "Status": outcome,
@@ -1173,7 +1180,16 @@ with tab_bt:
     with bt_col3:
         risk_per_trade = st.number_input("Risk Per Trade (₹)", min_value=500, max_value=1000000, value=5000, step=500)
     with bt_col4:
-        exit_strategy = st.selectbox("Exit Strategy", ["1:1 Target", "1:2 Target", "1:2 or Exit at End of Day"], index=2)
+        exit_strategy = st.selectbox(
+            "Exit Strategy",
+            ["1:1 Target", "1:2 Target", "1:2 or Exit at End of Day",
+             "Zone-width RR (1:3 narrow, 1:2 wide)",
+             "Zone-width RR (1:3 narrow, 1:2 wide) or Exit at End of Day"],
+            index=2,
+            help="Zone-width RR: zones narrower than the threshold use a 1:3 target, wider zones use 1:2. "
+                 "Zone width = (Proximal - Distal) / Proximal.")
+    with bt_col3:
+        zone_thr = st.number_input("Zone width threshold % (Zone-width RR)", min_value=0.1, value=2.0, step=0.25)
 
     d_col1, d_col2, d_col3 = st.columns([1.2, 1.2, 1.6])
     today_dt = get_ist_now().date()
@@ -1221,7 +1237,7 @@ with tab_bt:
                         min_price=min_cmp, base_ratio_max=base_body_pct / 100.0,
                         leg_ratio_min=leg_body_pct / 100.0, bo_pct=bt_bo, min_move_pct=bt_move,
                         gap_up_pct=gap_up_min_pct / 100.0, buffer_pct=test_buffer_pct / 100.0,
-                        allow_pause=allow_pause_candle)
+                        allow_pause=allow_pause_candle, zone_width_thr_pct=zone_thr)
                     return sym, called, trades, None
                 except Exception as e:
                     return sym, False, [], f"{sym}: {e}"
@@ -1284,6 +1300,7 @@ with tab_bt:
             "Distal": st.column_config.NumberColumn("Distal (₹)", format="%.2f"),
             "SL (Distal - 1%)": st.column_config.NumberColumn("SL (₹)", format="%.2f"),
             "Target": st.column_config.NumberColumn("Target (₹)", format="%.2f"),
+            "Zone Width %": st.column_config.NumberColumn("Zone Width (%)", format="%.2f"),
             "Exit Price": st.column_config.NumberColumn("Exit (₹)", format="%.2f"),
             "Net P&L (₹)": st.column_config.NumberColumn("Net P&L (₹)", format="%.2f"),
         }
