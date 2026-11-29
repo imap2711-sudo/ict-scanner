@@ -116,8 +116,9 @@ CACHE_ROOT = "dhan_market_cache"
 DAILY_CACHE_DIR = os.path.join(CACHE_ROOT, "daily")
 INTRA25_CACHE_DIR = os.path.join(CACHE_ROOT, "intraday_25m")
 INTRA5_CACHE_DIR = os.path.join(CACHE_ROOT, "intraday_5m")
+INTRA1_CACHE_DIR = os.path.join(CACHE_ROOT, "intraday_1m")
 SYNC_FILE = os.path.join(CACHE_ROOT, "sync_meta.json")
-_KIND_DIR = {"daily": DAILY_CACHE_DIR, "i25": INTRA25_CACHE_DIR, "i5": INTRA5_CACHE_DIR}
+_KIND_DIR = {"daily": DAILY_CACHE_DIR, "i25": INTRA25_CACHE_DIR, "i5": INTRA5_CACHE_DIR, "i1": INTRA1_CACHE_DIR}
 
 for d in _KIND_DIR.values():
     os.makedirs(d, exist_ok=True)
@@ -208,12 +209,12 @@ def _save_cached_df(df, filepath):
 def get_cache_stats():
     def cnt(p):
         return sum(1 for f in os.listdir(p) if f.endswith(".pkl")) if os.path.exists(p) else 0
-    return cnt(DAILY_CACHE_DIR), cnt(INTRA25_CACHE_DIR), cnt(INTRA5_CACHE_DIR)
+    return cnt(DAILY_CACHE_DIR), cnt(INTRA25_CACHE_DIR), cnt(INTRA5_CACHE_DIR), cnt(INTRA1_CACHE_DIR)
 
 
 def export_cache_bundle_bytes():
-    bundle = {"daily": {}, "intraday_25m": {}, "intraday_5m": {}}
-    for key, folder in [("daily", DAILY_CACHE_DIR), ("intraday_25m", INTRA25_CACHE_DIR), ("intraday_5m", INTRA5_CACHE_DIR)]:
+    bundle = {"daily": {}, "intraday_25m": {}, "intraday_5m": {}, "intraday_1m": {}}
+    for key, folder in [("daily", DAILY_CACHE_DIR), ("intraday_25m", INTRA25_CACHE_DIR), ("intraday_5m", INTRA5_CACHE_DIR), ("intraday_1m", INTRA1_CACHE_DIR)]:
         for fname in os.listdir(folder):
             if fname.endswith(".pkl"):
                 df = _load_cached_df(os.path.join(folder, fname))
@@ -225,7 +226,7 @@ def export_cache_bundle_bytes():
 def import_cache_bundle_bytes(compressed_bytes):
     bundle = pickle.loads(gzip.decompress(compressed_bytes))
     restored = 0
-    for key, folder in [("daily", DAILY_CACHE_DIR), ("intraday_25m", INTRA25_CACHE_DIR), ("intraday_5m", INTRA5_CACHE_DIR)]:
+    for key, folder in [("daily", DAILY_CACHE_DIR), ("intraday_25m", INTRA25_CACHE_DIR), ("intraday_5m", INTRA5_CACHE_DIR), ("intraday_1m", INTRA1_CACHE_DIR)]:
         for fname, df in bundle.get(key, {}).items():
             if isinstance(df, pd.DataFrame) and not df.empty:
                 existing = _load_cached_df(os.path.join(folder, fname))
@@ -656,6 +657,23 @@ def fetch_dhan_125m_incremental(security_id, access_token, req_from_dt, req_to_d
     return build_125m_bars(df_25), api_called
 
 
+def fetch_dhan_1m_for_date(security_id, access_token, target_date):
+    """Fetches and caches 1-minute candles for a single trading date to resolve intra-bar look-ahead bias."""
+    cache_path = os.path.join(INTRA1_CACHE_DIR, f"{security_id}_{target_date.isoformat()}.pkl")
+    cached = _load_cached_df(cache_path)
+    if cached is not None:
+        return cached, False
+
+    day_start = datetime.combine(target_date, datetime.min.time())
+    day_end = datetime.combine(target_date, datetime.max.time())
+    df_1m = _api_fetch_intraday_chunks(security_id, access_token, day_start, day_end, interval="1")
+    if df_1m is not None and not df_1m.empty:
+        if target_date < get_expected_latest_market_date() or not is_market_live_now():
+            _save_cached_df(df_1m, cache_path)
+        return df_1m, True
+    return None, True
+
+
 def build_125m_bars(df_25):
     """
     Session-aligned 125-minute candles: every trading day is cut at 09:15, 11:20, 13:25.
@@ -885,7 +903,8 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
                                   risk_per_trade, exit_strategy_choice,
                                   min_price, base_ratio_max, leg_ratio_min,
                                   bo_pct, min_move_pct, gap_up_pct,
-                                  buffer_pct, allow_pause, zone_width_thr_pct=2.0, entry_before_1230=False, include_shorts=False):
+                                  buffer_pct, allow_pause, zone_width_thr_pct=2.0,
+                                  entry_before_1230=False, include_shorts=False, use_1m_drilldown=True):
     dynamic_rr = exit_strategy_choice.startswith("Zone-width RR")
     is_eod_exit = (exit_strategy_choice == "1:2 or Exit at End of Day"
                    or (dynamic_rr and exit_strategy_choice.endswith("End of Day")))
@@ -1020,40 +1039,117 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
                 exit_price = proximal
 
             if e >= 0:
-                exact_entry_ts = idx5[e]
-                if cutoff is not None and (exact_entry_ts.hour * 60 + exact_entry_ts.minute) >= cutoff:
-                    continue
-                if l5[e] <= sl_price:
-                    outcome = "Unsuccessful (SL Hit)"
-                    exit_ts_str = exact_entry_ts.strftime("%Y-%m-%d %H:%M")
-                    exit_price = sl_price
-                elif is_eod_exit:
-                    day_end = int(np.searchsorted(day5, day5[e], side="right"))
-                    kind, k = _scan_exit(l5, h5, sl_price, target_price, e + 1, day_end)
-                    if kind == "SL":
-                        outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
-                        exit_ts_str = idx5[k].strftime("%Y-%m-%d %H:%M")
-                    elif kind == "TP":
-                        outcome, exit_price = f"Successful (1:{rr_ratio} Target)", target_price
-                        exit_ts_str = idx5[k].strftime("%Y-%m-%d %H:%M")
-                    else:
-                        last_i = day_end - 1
-                        exit_price = float(c5[last_i])
-                        exit_ts_str = idx5[last_i].strftime("%Y-%m-%d %H:%M")
-                        if exit_price > proximal:
-                            outcome = "Successful (EOD Close Profit)"
-                        elif exit_price < proximal:
-                            outcome = "Unsuccessful (EOD Close Loss)"
+                m5_touch_ts = idx5[e]
+                resolved_on_1m = False
+
+                if use_1m_drilldown:
+                    df1, called_1m = fetch_dhan_1m_for_date(sid, access_token, m5_touch_ts.date())
+                    any_api_call = any_api_call or bool(called_1m)
+                    if df1 is not None and not df1.empty:
+                        o1r = df1['Open'].to_numpy(dtype=float)
+                        l1r = df1['Low'].to_numpy(dtype=float)
+                        h1r = df1['High'].to_numpy(dtype=float)
+                        c1r = df1['Close'].to_numpy(dtype=float)
+                        o1 = -o1r if is_short else o1r
+                        l1 = -h1r if is_short else l1r
+                        h1 = -l1r if is_short else h1r
+                        c1 = -c1r if is_short else c1r
+                        idx1 = df1.index
+
+                        s1 = int(idx1.searchsorted(m5_touch_ts, side="left"))
+                        e1 = _first_true(l1 <= tripwire, s1)
+                        if e1 >= 0:
+                            resolved_on_1m = True
+                            exact_entry_ts = idx1[e1]
+                            if cutoff is not None and (exact_entry_ts.hour * 60 + exact_entry_ts.minute) >= cutoff:
+                                continue
+                            # Skip unrealistic entries on the final square-off bars (15:25-15:29) for intraday EOD strategies
+                            if is_eod_exit and exact_entry_ts.hour == 15 and exact_entry_ts.minute >= 25:
+                                continue
+
+                            fill_src = "1m"
+                            if o1[e1] <= sl_price:
+                                outcome = "Skipped (Gapped Past SL)"
+                                exit_ts_str = exact_entry_ts.strftime("%Y-%m-%d %H:%M")
+                                exit_price = proximal
+                            elif l1[e1] <= sl_price:
+                                outcome = "Unsuccessful (SL Hit)"
+                                exit_ts_str = exact_entry_ts.strftime("%Y-%m-%d %H:%M")
+                                exit_price = sl_price
+                            elif is_eod_exit:
+                                kind, k = _scan_exit(l1, h1, sl_price, target_price, e1 + 1, len(l1))
+                                if kind == "SL":
+                                    outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
+                                    exit_ts_str = idx1[k].strftime("%Y-%m-%d %H:%M")
+                                elif kind == "TP":
+                                    outcome, exit_price = f"Successful (1:{rr_ratio} Target)", target_price
+                                    exit_ts_str = idx1[k].strftime("%Y-%m-%d %H:%M")
+                                else:
+                                    last_i = len(l1) - 1
+                                    exit_price = float(c1[last_i])
+                                    exit_ts_str = idx1[last_i].strftime("%Y-%m-%d %H:%M")
+                                    if exit_price > proximal:
+                                        outcome = "Successful (EOD Close Profit)"
+                                    elif exit_price < proximal:
+                                        outcome = "Unsuccessful (EOD Close Loss)"
+                                    else:
+                                        outcome = "Breakeven (EOD Close)"
+                            else:
+                                # Scan remainder of trigger day on 1m, then continue on 5m for subsequent days
+                                kind, k = _scan_exit(l1, h1, sl_price, target_price, e1 + 1, len(l1))
+                                if kind == "SL":
+                                    outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
+                                    exit_ts_str = idx1[k].strftime("%Y-%m-%d %H:%M")
+                                elif kind == "TP":
+                                    outcome, exit_price = f"Successful (1:{rr_ratio} Target)", target_price
+                                    exit_ts_str = idx1[k].strftime("%Y-%m-%d %H:%M")
+                                else:
+                                    next_day_s5 = int(np.searchsorted(day5, day5[e], side="right"))
+                                    kind5, k5 = _scan_exit(l5, h5, sl_price, target_price, next_day_s5, len(l5))
+                                    if kind5 == "SL":
+                                        outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
+                                        exit_ts_str = idx5[k5].strftime("%Y-%m-%d %H:%M")
+                                    elif kind5 == "TP":
+                                        outcome, exit_price = f"Successful (1:{rr_ratio} Target)", target_price
+                                        exit_ts_str = idx5[k5].strftime("%Y-%m-%d %H:%M")
+
+                if not resolved_on_1m:
+                    exact_entry_ts = m5_touch_ts
+                    if cutoff is not None and (exact_entry_ts.hour * 60 + exact_entry_ts.minute) >= cutoff:
+                        continue
+                    if is_eod_exit and exact_entry_ts.hour == 15 and exact_entry_ts.minute >= 25:
+                        continue
+                    if l5[e] <= sl_price:
+                        outcome = "Unsuccessful (SL Hit)"
+                        exit_ts_str = exact_entry_ts.strftime("%Y-%m-%d %H:%M")
+                        exit_price = sl_price
+                    elif is_eod_exit:
+                        day_end = int(np.searchsorted(day5, day5[e], side="right"))
+                        kind, k = _scan_exit(l5, h5, sl_price, target_price, e + 1, day_end)
+                        if kind == "SL":
+                            outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
+                            exit_ts_str = idx5[k].strftime("%Y-%m-%d %H:%M")
+                        elif kind == "TP":
+                            outcome, exit_price = f"Successful (1:{rr_ratio} Target)", target_price
+                            exit_ts_str = idx5[k].strftime("%Y-%m-%d %H:%M")
                         else:
-                            outcome = "Breakeven (EOD Close)"
-                else:
-                    kind, k = _scan_exit(l5, h5, sl_price, target_price, e + 1, len(l5))
-                    if kind == "SL":
-                        outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
-                        exit_ts_str = idx5[k].strftime("%Y-%m-%d %H:%M")
-                    elif kind == "TP":
-                        outcome, exit_price = f"Successful (1:{rr_ratio} Target)", target_price
-                        exit_ts_str = idx5[k].strftime("%Y-%m-%d %H:%M")
+                            last_i = day_end - 1
+                            exit_price = float(c5[last_i])
+                            exit_ts_str = idx5[last_i].strftime("%Y-%m-%d %H:%M")
+                            if exit_price > proximal:
+                                outcome = "Successful (EOD Close Profit)"
+                            elif exit_price < proximal:
+                                outcome = "Unsuccessful (EOD Close Loss)"
+                            else:
+                                outcome = "Breakeven (EOD Close)"
+                    else:
+                        kind, k = _scan_exit(l5, h5, sl_price, target_price, e + 1, len(l5))
+                        if kind == "SL":
+                            outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
+                            exit_ts_str = idx5[k].strftime("%Y-%m-%d %H:%M")
+                        elif kind == "TP":
+                            outcome, exit_price = f"Successful (1:{rr_ratio} Target)", target_price
+                            exit_ts_str = idx5[k].strftime("%Y-%m-%d %H:%M")
         else:
             # no 5-min data at all: fall back to the scan timeframe's own bars
             if cutoff is not None and (trigger_bar_ts.hour * 60 + trigger_bar_ts.minute) >= cutoff:
@@ -1134,14 +1230,14 @@ LIMITER.set_rate(api_rps)
 
 st.sidebar.markdown("---")
 st.sidebar.title("💾 Incremental Data Cache")
-d_cnt, i25_cnt, i5_cnt = get_cache_stats()
+d_cnt, i25_cnt, i5_cnt, i1_cnt = get_cache_stats()
 st.sidebar.caption(
-    f"Cached: **{d_cnt}** Daily | **{i25_cnt}** 25m | **{i5_cnt}** 5m files.\n"
+    f"Cached: **{d_cnt}** Daily | **{i25_cnt}** 25m | **{i5_cnt}** 5m | **{i1_cnt}** 1m files.\n"
     f"Latest expected trading day: `{get_expected_latest_market_date()}`."
 )
 
 # Backup is built ONLY when asked (building it reads + gzips the whole cache; doing that on every rerun froze the app)
-if d_cnt > 0 or i25_cnt > 0 or i5_cnt > 0:
+if d_cnt > 0 or i25_cnt > 0 or i5_cnt > 0 or i1_cnt > 0:
     if st.sidebar.button("📦 Prepare Cache Backup", use_container_width=True):
         with st.spinner("Compressing cache..."):
             st.session_state["cache_bundle"] = export_cache_bundle_bytes()
@@ -1441,6 +1537,9 @@ with tab_bt:
                                      help="Adds supply zones: big-body leg-in, small base, then bearish / gap-down leg-out(s). "
                                           "Short entry = price rising back to the zone's proximal line (lower edge of the base body); "
                                           "SL = Distal (base high) + 1%; target = RR x risk below entry. Short P&L is added to the totals.")
+        use_1m_drilldown = st.checkbox("1-Min precision fills (prevent intra-bar look-ahead bias)", value=True,
+                                       help="After a 5-min bar touches Proximal, fetches 1-min candles for that trading day "
+                                            "to sequence exact entry, SL, target, and gap-through fills (falls back to 5m if unavailable).")
 
     d_col1, d_col2, d_col3 = st.columns([1.2, 1.2, 1.6])
     today_dt = get_ist_now().date()
@@ -1489,7 +1588,8 @@ with tab_bt:
                         leg_ratio_min=leg_body_pct / 100.0, bo_pct=bt_bo, min_move_pct=bt_move,
                         gap_up_pct=gap_up_min_pct / 100.0, buffer_pct=test_buffer_pct / 100.0,
                         allow_pause=allow_pause_candle, zone_width_thr_pct=zone_thr,
-                        entry_before_1230=entry_before_1230, include_shorts=include_shorts)
+                        entry_before_1230=entry_before_1230, include_shorts=include_shorts,
+                        use_1m_drilldown=use_1m_drilldown)
                     return sym, called, trades, None
                 except Exception as e:
                     return sym, False, [], f"{sym}: {e}"
