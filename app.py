@@ -128,8 +128,10 @@ for d in _KIND_DIR.values():
 def get_sync_state():
     data = {}
     try:
-        with open(SYNC_FILE) as f:
-            data = json.load(f)
+        with open(SYNC_FILE, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if isinstance(loaded, dict):
+            data = loaded
     except Exception:
         pass
     return {"data": data, "lock": threading.Lock()}
@@ -405,23 +407,39 @@ def load_leverage_lists():
 # 1. NSE UNIVERSE & DHAN MAPPING
 #    (cached functions RAISE on failure so a failed download is never cached for 24h)
 # -------------------------------------------------------------
+SCRIP_MASTER_CACHE = os.path.join(CACHE_ROOT, "scrip_master_nse_eq.json")
+
+
 @st.cache_data(ttl=86400, show_spinner="Loading Dhan scrip master...")
 def _fetch_scrip_master():
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-    res = requests.get("https://images.dhan.co/api-data/api-scrip-master.csv", headers=headers, timeout=(10, 90))
-    res.raise_for_status()
-    df = pd.read_csv(
-        io.StringIO(res.text), low_memory=False,
-        usecols=['SEM_EXM_EXCH_ID', 'SEM_SERIES', 'SEM_TRADING_SYMBOL', 'SEM_SMST_SECURITY_ID']
-    )
-    df = df[
-        (df['SEM_EXM_EXCH_ID'].astype(str).str.strip() == 'NSE') &
-        (df['SEM_SERIES'].astype(str).str.strip() == 'EQ')
-    ].copy()
-    df['SYM'] = df['SEM_TRADING_SYMBOL'].astype(str).str.strip().str.upper()
-    df['SID'] = df['SEM_SMST_SECURITY_ID'].astype(str).str.strip()
-    df = df[df['SYM'] != ""].drop_duplicates('SYM')
-    return dict(zip(df['SYM'], df['SID']))
+    try:
+        res = requests.get("https://images.dhan.co/api-data/api-scrip-master.csv", headers=headers, timeout=(6, 20))
+        res.raise_for_status()
+        df = pd.read_csv(
+            io.StringIO(res.text), low_memory=False,
+            usecols=['SEM_EXM_EXCH_ID', 'SEM_SERIES', 'SEM_TRADING_SYMBOL', 'SEM_SMST_SECURITY_ID']
+        )
+        df = df[
+            (df['SEM_EXM_EXCH_ID'].astype(str).str.strip() == 'NSE') &
+            (df['SEM_SERIES'].astype(str).str.strip() == 'EQ')
+        ].copy()
+        df['SYM'] = df['SEM_TRADING_SYMBOL'].astype(str).str.strip().str.upper()
+        df['SID'] = df['SEM_SMST_SECURITY_ID'].astype(str).str.strip()
+        df = df[df['SYM'] != ""].drop_duplicates('SYM')
+        mapping = dict(zip(df['SYM'], df['SID']))
+        try:
+            os.makedirs(CACHE_ROOT, exist_ok=True)
+            with open(SCRIP_MASTER_CACHE, "w", encoding="utf-8") as f:
+                json.dump(mapping, f)
+        except Exception:
+            pass
+        return mapping
+    except Exception:
+        if os.path.exists(SCRIP_MASTER_CACHE):
+            with open(SCRIP_MASTER_CACHE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        raise
 
 
 def get_dhan_scrip_master():
@@ -805,7 +823,7 @@ def extract_all_valid_dz_patterns(df, min_price=60.0, base_ratio_max=0.40,
         pct_move = (((base_close - c[curr]) if short else (c[curr] - base_close)) / base_close) * 100.0
         if pct_move < min_move_pct:
             continue
-        if proximal <= min_price:
+        if proximal <= min_price or distal <= min_price:
             continue
 
         tags = []
