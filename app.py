@@ -744,7 +744,8 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
 
     for p in patterns:
         i = p["first_legout_idx"]
-        if i + 1 >= n:
+        last = p["last_legout_idx"]  # the zone only becomes valid once its LAST leg-out candle has closed
+        if last + 1 >= n:
             continue
 
         proximal, distal = p["proximal"], p["distal"]
@@ -758,10 +759,16 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
         target_price = proximal + (rr_ratio * risk_per_share)
         tripwire = proximal * (1.0 + buffer_pct)
 
-        t = _first_true(tf_l <= tripwire, i + 1)
+        # Same rule as the live scanner: a zone that was touched/broken while still forming is not a valid zone
+        if last > i and ((tf_c[i + 1:last + 1] < distal).any() or (tf_l[i + 1:last + 1] <= tripwire).any()):
+            continue
+
+        # Entries are only possible AFTER the leg-out sequence is complete (no look-ahead into the move that
+        # confirms the zone)
+        t = _first_true(tf_l <= tripwire, last + 1)
         if t < 0:
             continue
-        d = _first_true(tf_c < distal, i + 1)
+        d = _first_true(tf_c < distal, last + 1)
         if 0 <= d < t:
             continue  # zone destroyed before it was ever touched
 
