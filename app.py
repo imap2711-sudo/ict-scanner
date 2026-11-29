@@ -591,10 +591,12 @@ def fetch_nse_symbol_list(universe_choice):
         return None
 
 
-def get_mapped_universe(universe_choice):
+def get_mapped_universe(universe_choice, include_etfs=False):
     dhan_map = get_dhan_scrip_master()
     if universe_choice == LEV5_LABEL:
-        return [(s, dhan_map[s]) for s in load_lev5_symbols() if s in dhan_map]
+        stocks, etfs = load_leverage_lists()
+        syms = stocks + (etfs if include_etfs else [])
+        return [(s, dhan_map[s]) for s in syms if s in dhan_map]
     nse_syms = fetch_nse_symbol_list(universe_choice)
 
     if nse_syms:
@@ -1269,44 +1271,34 @@ min_cmp = st.sidebar.number_input(
 )
 
 include_etfs = False
-if selected_universe == UNIVERSE_5X:
+if selected_universe == LEV5_LABEL:
     include_etfs = st.sidebar.checkbox("Include ETFs / funds with 5x", value=False,
                                        help="Off = only company stocks (INE ISINs). On = also ETFs such as NIFTYBEES.")
-    lev_up = st.sidebar.file_uploader("Update 5x list (paste Dhan's table into a .txt)", type=["txt", "tsv"], key="lev_up")
-    if lev_up is not None and st.sidebar.button("Save uploaded 5x list", use_container_width=True):
-        new_st, new_etf = parse_leverage_list(lev_up.read().decode("utf-8", errors="ignore"))
-        if len(new_st) >= 50:
-            os.makedirs(CACHE_ROOT, exist_ok=True)
-            with open(LEVERAGE_FILE, "w") as f:
-                json.dump({"stocks": new_st, "etfs": new_etf}, f)
-            st.sidebar.success(f"Saved {len(new_st)} stocks + {len(new_etf)} ETFs.")
-            st.rerun()
-        else:
-            st.sidebar.error("Could not find 5x rows in that file.")
 
 mapped_stocks = get_mapped_universe(selected_universe, include_etfs)
 total_available = len(mapped_stocks)
 st.sidebar.caption(f"Loaded **{total_available}** mapped NSE_EQ stocks in `{selected_universe}`.")
 
 if selected_universe == LEV5_LABEL:
-    _all5 = load_lev5_symbols()
+    _st5, _etf5 = load_leverage_lists()
+    _all5 = _st5 + (_etf5 if include_etfs else [])
     _unmapped = len(_all5) - total_available
     if _unmapped > 0:
         st.sidebar.caption(f"{_unmapped} of {len(_all5)} listed symbols have no NSE_EQ match in Dhan's scrip master and are skipped.")
     with st.sidebar.expander("Refresh 5x list from Dhan"):
-        st.caption("Copy the full table from Dhan's margin/leverage page and paste it here (or upload it as .txt).")
+        st.caption("Copy the full table from Dhan's margin/leverage page and paste it here (or upload it as .txt/.tsv).")
         pasted = st.text_area("Paste Dhan table", height=100, label_visibility="collapsed")
-        up_lev = st.file_uploader("or upload .txt", type=["txt", "csv", "tsv"], key="lev5_up")
+        up_lev = st.file_uploader("or upload .txt/.tsv", type=["txt", "csv", "tsv"], key="lev5_up")
         if st.button("Save 5x list", use_container_width=True):
             txt = pasted or (up_lev.read().decode("utf-8", errors="ignore") if up_lev else "")
-            new_syms = parse_leverage_table(txt)
-            if len(new_syms) < 50:
+            new_st, new_etf = parse_leverage_list(txt)
+            if len(new_st) < 50:
                 st.error("Could not find a valid 5x list in that text (need the tab-separated Dhan table).")
             else:
                 os.makedirs(CACHE_ROOT, exist_ok=True)
-                with open(LEV5_FILE, "w") as f:
-                    f.write("\n".join(new_syms))
-                st.success(f"Saved {len(new_syms)} 5x stocks.")
+                with open(LEVERAGE_FILE, "w") as f:
+                    json.dump({"stocks": new_st, "etfs": new_etf}, f)
+                st.success(f"Saved {len(new_st)} 5x stocks + {len(new_etf)} ETFs.")
                 st.rerun()
 
 max_stocks = st.sidebar.slider(
