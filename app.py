@@ -683,22 +683,23 @@ def fetch_dhan_intraday_incremental(security_id, access_token, req_from_dt, req_
         lambda a, b: _api_fetch_intraday_chunks(security_id, access_token, a, b, interval=interval), force_refresh)
 
 
-def filter_special_sessions(df, exclude_special=True, min_start_cutoff_hm=(10, 0)):
-    """Drops weekend sessions (e.g., Sunday Diwali Muhurat) and abnormally late-starting special sessions."""
-    if df is None or df.empty or not exclude_special:
-        return df
-    # 1. Drop Saturday/Sunday sessions (catches weekend Muhurat trading automatically)
-    mask = df.index.weekday < 5
-    df = df[mask]
-    if df.empty:
-        return df
-    # 2. Drop historical days whose first candle starts after 10:00 AM IST (e.g., weekday evening Muhurat)
-    cut_mins = min_start_cutoff_hm[0] * 60 + min_start_cutoff_hm[1]
-    dates = df.index.normalize()
-    first_hm = df.index.to_series().groupby(dates).transform(lambda s: s.iloc[0].hour * 60 + s.iloc[0].minute)
-    today_date = get_ist_now().date()
-    keep_day = (first_hm <= cut_mins) | (df.index.date == today_date)
-    return df[keep_day]
+def get_special_session_dates(df, check_start_time=True, min_start_cutoff_hm=(10, 0)):
+    """Identifies weekend sessions (e.g., Sunday Diwali Muhurat) and abnormally late-starting special sessions.
+    Candles are KEPT in the price series so existing zones touched/broken during Muhurat are still invalidated;
+    this date set is used only to block new base formation and new trade entries on those dates."""
+    if df is None or df.empty:
+        return set()
+    idx = df.index
+    special = set(idx[idx.weekday >= 5].date)
+    if check_start_time:
+        cut_mins = min_start_cutoff_hm[0] * 60 + min_start_cutoff_hm[1]
+        today_date = get_ist_now().date()
+        first_ts_per_day = idx.to_series().groupby(idx.normalize()).first()
+        for ts in first_ts_per_day:
+            d = ts.date()
+            if d != today_date and (ts.hour * 60 + ts.minute) > cut_mins:
+                special.add(d)
+    return special
 
 
 def calc_dhan_intraday_charges(qty, entry_price, exit_price, is_short=False, slippage_pct=0.0):
@@ -720,14 +721,10 @@ def calc_dhan_intraday_charges(qty, entry_price, exit_price, is_short=False, sli
     return round(brokerage + stt + exch + sebi + stamp + gst + slippage, 2)
 
 
-def fetch_dhan_125m_incremental(security_id, access_token, req_from_dt, req_to_dt,
-                                force_refresh=False, exclude_special_sessions=True):
+def fetch_dhan_125m_incremental(security_id, access_token, req_from_dt, req_to_dt, force_refresh=False):
     df_25, api_called = fetch_dhan_intraday_incremental(
         security_id, access_token, req_from_dt, req_to_dt, interval="25", force_refresh=force_refresh
     )
-    if df_25 is None or df_25.empty:
-        return None, api_called
-    df_25 = filter_special_sessions(df_25, exclude_special=exclude_special_sessions)
     if df_25 is None or df_25.empty:
         return None, api_called
     return build_125m_bars(df_25), api_called
@@ -782,7 +779,8 @@ def build_125m_bars(df_25):
 # -------------------------------------------------------------
 def extract_all_valid_dz_patterns(df, min_price=60.0, base_ratio_max=0.40,
                                   leg_ratio_min=0.65, bo_pct=0.01, min_move_pct=7.0,
-                                  gap_up_pct=0.015, allow_pause=True, is_intraday=False, side="long"):
+                                  gap_up_pct=0.015, allow_pause=True, is_intraday=False, side="long",
+                                  excluded_dates=None):
     """side='long' finds demand zones (rally-base-rally...), side='short' finds supply zones (the mirror image:
     big-body leg-in, small base, then bearish / gap-down leg-out(s) closing below the base)."""
     if df is None or len(df) < 5:
@@ -821,8 +819,13 @@ def extract_all_valid_dz_patterns(df, min_price=60.0, base_ratio_max=0.40,
     date_fmt = '%Y-%m-%d %H:%M' if is_intraday else '%Y-%m-%d'
     patterns = []
 
+    bar_dates = df.index.date if excluded_dates else None
     for i in np.flatnonzero(one | two):
         i = int(i)
+        if excluded_dates:
+            legin_idx_chk = (i - 2) if one[i] else (i - 3)
+            if any(bar_dates[k] in excluded_dates for k in range(legin_idx_chk, i + 1)):
+                continue
         base_close = c[i - 1]
         is_gap_first = bool(gap_lo[i])
 
@@ -918,9 +921,11 @@ def detect_live_demand_zones(df, symbol, cmp, min_price=60.0, base_ratio_max=0.4
     if df is None or len(df) < 5 or pd.isna(cmp) or cmp <= min_price:
         return []
 
+    special_dates = get_special_session_dates(df, check_start_time=is_intraday)
     patterns = extract_all_valid_dz_patterns(
         df, min_price, base_ratio_max, leg_ratio_min, bo_pct,
-        min_move_pct, gap_up_pct, allow_pause, is_intraday
+        min_move_pct, gap_up_pct, allow_pause, is_intraday,
+        excluded_dates=special_dates
     )
     if not patterns:
         return []
@@ -1020,25 +1025,29 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
     if timeframe == "Daily (1D)":
         hist_start = entry_start_dt - timedelta(days=365 * 2)
         df_tf, called_tf = fetch_dhan_daily_incremental(sid, access_token, hist_start, now_dt)
-        if exclude_special_sessions and df_tf is not None and not df_tf.empty:
-            df_tf = df_tf[df_tf.index.weekday < 5]
         is_intra = False
     else:
         hist_start = entry_start_dt - timedelta(days=90)
-        df_tf, called_tf = fetch_dhan_125m_incremental(
-            sid, access_token, hist_start, now_dt, exclude_special_sessions=exclude_special_sessions
-        )
+        df_tf, called_tf = fetch_dhan_125m_incremental(sid, access_token, hist_start, now_dt)
         is_intra = True
 
     any_api_call = any_api_call or bool(called_tf)
     if df_tf is None or len(df_tf) < 5:
         return [], any_api_call
 
+    # Keep special-session candles (e.g., Sunday Diwali Muhurat) in df_tf so zones touched/broken
+    # during Muhurat are still marked as tested and never re-trigger on Monday.
+    special_dates = (
+        get_special_session_dates(df_tf, check_start_time=is_intra)
+        if exclude_special_sessions else set()
+    )
+
     all_patterns = []
     for sd in (["long", "short"] if include_shorts else ["long"]):
         all_patterns.extend(extract_all_valid_dz_patterns(
             df_tf, min_price, base_ratio_max, leg_ratio_min, bo_pct,
-            min_move_pct, gap_up_pct, allow_pause, is_intraday=is_intra, side=sd))
+            min_move_pct, gap_up_pct, allow_pause, is_intraday=is_intra, side=sd,
+            excluded_dates=special_dates))
     if not all_patterns:
         return [], any_api_call
 
@@ -1111,6 +1120,8 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
 
         trigger_bar_ts = tf_idx[t]
         trigger_date_only = trigger_bar_ts.date()
+        if exclude_special_sessions and trigger_date_only in special_dates:
+            continue  # Zone was tapped on a special session (consumed), skip entry
         if not (entry_start_dt.date() <= trigger_date_only <= entry_end_dt.date()):
             continue
 
@@ -1120,8 +1131,6 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
             df5, called_5m = fetch_dhan_intraday_incremental(sid, access_token, fetch_from, now_dt, interval="5")
             any_api_call = any_api_call or bool(called_5m)
             m5_loaded = True
-            if df5 is not None and not df5.empty:
-                df5 = filter_special_sessions(df5, exclude_special=exclude_special_sessions)
             if df5 is not None and not df5.empty:
                 has5 = True
                 o5r = df5['Open'].to_numpy(dtype=float)
@@ -1202,13 +1211,19 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
                             if cutoff is not None and entry_hm >= cutoff:
                                 continue
 
-                            # Effective EOD exit bar index on 1m (respects both MIS square-off time & CAS 15:14 close)
+                            # Effective EOD exit bar index on 1m (respects exact MIS square-off time & CAS 15:14 close).
+                            # Open-stamped 1m bar HH:MM closes at HH:MM+1 (so 15:14 closes at 15:15:00);
+                            # Close-stamped 1m bar HH:MM closes at HH:MM (so 15:15 closes at 15:15:00).
                             if is_eod_exit and sq_off_hm is not None:
-                                sq_end_1m = int(np.searchsorted(hm1, sq_off_hm, side="right"))
+                                max_1m_hm = (
+                                    sq_off_hm if is_close_ts_1m
+                                    else (sq_off_hm - 1 if sq_off_hm != (15 * 60 + 29) else sq_off_hm)
+                                )
+                                sq_end_1m = int(np.searchsorted(hm1, max_1m_hm, side="right"))
                                 if sq_end_1m <= e1:
                                     continue
-                                # Also guard CAS stocks whose last bar is 15:14 against entries with <5 mins left
-                                if (int(hm1[sq_end_1m - 1]) - entry_hm) < 5:
+                                last_close_hm_1m = int(hm1[sq_end_1m - 1]) + (0 if is_close_ts_1m else 1)
+                                if (last_close_hm_1m - entry_hm) < 5:
                                     continue
                             else:
                                 sq_end_1m = len(l1)
@@ -1268,7 +1283,7 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
                     day_end = int(np.searchsorted(day5, day5[e], side="right"))
                     if is_eod_exit and sq_off_hm is not None:
                         # 5m bars are open-stamped: a bar at T closes at T+5m, so cap at bars closing <= sq_off_hm
-                        max_bar_hm = sq_off_hm - 5 if sq_off_hm < (15 * 60 + 29) else (15 * 60 + 25)
+                        max_bar_hm = min(15 * 60 + 25, sq_off_hm - 5)
                         day_hm_slice = hm5[e:day_end]
                         sq_len5 = int(np.searchsorted(day_hm_slice, max_bar_hm, side="right"))
                         sq_end_5 = e + sq_len5
@@ -1745,7 +1760,7 @@ with tab_bt:
                  "Zone width = (Proximal - Distal) / Proximal.")
         eod_square_off = st.selectbox(
             "MIS Square-Off Time (EOD strategies)",
-            ["15:10", "15:15", "15:20", "15:29 (Market Close)"],
+            ["15:10", "15:15", "15:20", "15:30 (Market Close)"],
             index=1,
             help="Realistic broker MIS auto-square-off cutoff (Dhan squares off MIS around 15:15-15:20 IST; CAS stocks close at 15:14).")
         latest_eod_entry = st.selectbox(
