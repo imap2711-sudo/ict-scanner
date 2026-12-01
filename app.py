@@ -62,6 +62,7 @@ class _RateLimiter:
         self.next_t = 0.0
         self.retries = 0
         self.failures = 0
+        self.auth_errors = 0
 
     def set_rate(self, rps):
         self.interval = 1.0 / max(0.5, float(rps))
@@ -96,6 +97,10 @@ def _post_json(url, headers, payload, timeout=(5, 15), retries=3):
             res = SESSION.post(url, json=payload, headers=headers, timeout=timeout)
             if res.status_code == 200:
                 return res.json()
+            if res.status_code in (401, 403):
+                LIMITER.auth_errors += 1
+                LIMITER.failures += 1
+                return None
             if res.status_code in (429, 500, 502, 503, 504):
                 LIMITER.retries += 1
                 time.sleep(1.5 * (attempt + 1))
@@ -425,8 +430,10 @@ def _fetch_scrip_master():
             (df['SEM_SERIES'].astype(str).str.strip() == 'EQ')
         ].copy()
         df['SYM'] = df['SEM_TRADING_SYMBOL'].astype(str).str.strip().str.upper()
-        df['SID'] = df['SEM_SMST_SECURITY_ID'].astype(str).str.strip()
-        df = df[df['SYM'] != ""].drop_duplicates('SYM')
+        sid_num = pd.to_numeric(df['SEM_SMST_SECURITY_ID'], errors='coerce')
+        df = df[sid_num.notna()].copy()
+        df['SID'] = sid_num.loc[df.index].astype('int64').astype(str)
+        df = df[(df['SYM'] != "") & (df['SYM'] != "NAN")].drop_duplicates('SYM')
         mapping = dict(zip(df['SYM'], df['SID']))
         try:
             os.makedirs(CACHE_ROOT, exist_ok=True)
@@ -516,7 +523,12 @@ def fetch_dhan_ltp_batch(security_ids, client_id, access_token):
         "client-id": client_id.strip()
     }
     ltp_dict = {}
-    int_ids = [int(sid) for sid in security_ids]
+    int_ids = []
+    for sid in security_ids:
+        try:
+            int_ids.append(int(float(sid)))
+        except (ValueError, TypeError):
+            continue
     for n, chunk_start in enumerate(range(0, len(int_ids), 500)):
         if n:
             time.sleep(1.1)  # quote endpoint allows ~1 request/sec
@@ -577,10 +589,14 @@ def _api_fetch_intraday_chunks(security_id, access_token, from_dt, to_dt, interv
         }
         j = _post_json("https://api.dhan.co/v2/charts/intraday", headers, payload)
         if j is None:
+            if chunks:
+                break  # keep valid recent chunks if older history exceeds Dhan's intraday window
             return None
         try:
             df_c = _df_from_payload(j)
         except Exception:
+            if chunks:
+                break
             return None
         if not df_c.empty:
             chunks.append(df_c)
@@ -1305,9 +1321,12 @@ if d_cnt > 0 or i25_cnt > 0 or i5_cnt > 0 or i1_cnt > 0:
 uploaded_cache = st.sidebar.file_uploader("Restore Cache Backup (.gz)", type=["gz"], label_visibility="collapsed")
 if uploaded_cache is not None:
     if st.sidebar.button("⚡ Load Uploaded Cache", use_container_width=True):
-        cnt = import_cache_bundle_bytes(uploaded_cache.read())
-        st.sidebar.success(f"Restored {cnt} cached stock files!")
-        st.rerun()
+        try:
+            cnt = import_cache_bundle_bytes(uploaded_cache.getvalue())
+            st.sidebar.success(f"Restored {cnt} cached stock files!")
+            st.rerun()
+        except Exception as e:
+            st.sidebar.error(f"Invalid cache archive: {e}")
 
 if st.sidebar.button("🗑️ Clear Local Data Cache", use_container_width=True):
     import shutil
@@ -1359,13 +1378,18 @@ mapped_stocks = get_mapped_universe(selected_universe, include_etfs)
 total_available = len(mapped_stocks)
 st.sidebar.caption(f"Loaded **{total_available}** mapped NSE_EQ stocks in `{selected_universe}`.")
 
-max_stocks = st.sidebar.slider(
-    "Max Stocks to Process",
-    min_value=min(50, max(1, total_available)),
-    max_value=max(50, total_available),
-    value=total_available,
-    step=50
-)
+if total_available <= 1:
+    max_stocks = total_available
+else:
+    _slider_min = min(50, total_available - 1) if total_available <= 50 else 50
+    _slider_step = 50 if (total_available - _slider_min) >= 50 else 1
+    max_stocks = st.sidebar.slider(
+        "Max Stocks to Process",
+        min_value=_slider_min,
+        max_value=total_available,
+        value=total_available,
+        step=_slider_step
+    )
 
 st.sidebar.markdown("---")
 st.sidebar.title("⚙️ Demand Zone Rules")
@@ -1412,7 +1436,7 @@ def run_zone_scan(fetch_fn, is_intraday, bo_pct, move_pct, label):
     status = st.empty()
     st_ = {"api": 0, "hits": [], "errs": []}
     t0 = time.time()
-    LIMITER.retries = LIMITER.failures = 0
+    LIMITER.retries = LIMITER.failures = LIMITER.auth_errors = 0
 
     def on_progress(n, res):
         sym, called, zones, err = res
@@ -1427,6 +1451,8 @@ def run_zone_scan(fetch_fn, is_intraday, bo_pct, move_pct, label):
     run_pool(eligible, work, on_progress)
     msg = (f"{label} complete in {time.time() - t0:.0f}s: {len(st_['hits'])} untested zones "
            f"({st_['api']} downloaded, {len(eligible) - st_['api']} from cache).")
+    if LIMITER.auth_errors:
+        st.error(f"DhanHQ returned {LIMITER.auth_errors} authentication error(s) (HTTP 401/403). Your Access Token may be expired or invalid—please generate a fresh token and retry.")
     if LIMITER.retries or LIMITER.failures:
         msg += f" Rate-limit retries: {LIMITER.retries}, failed requests: {LIMITER.failures} (lower API speed if high)."
     status.success(msg)
@@ -1600,6 +1626,10 @@ with tab_bt:
     if date_mode == "Specific Date":
         with d_col1:
             specific_entry_date = st.date_input("Select Entry Date", value=today_dt - timedelta(days=5), max_value=today_dt)
+            if isinstance(specific_entry_date, tuple):
+                specific_entry_date = specific_entry_date[0] if specific_entry_date else today_dt
+            if specific_entry_date is None:
+                specific_entry_date = today_dt
             entry_start = datetime.combine(specific_entry_date, datetime.min.time())
             entry_end = datetime.combine(specific_entry_date, datetime.max.time())
         with d_col2:
@@ -1609,6 +1639,10 @@ with tab_bt:
             start_entry_date = st.date_input("Entry From Date", value=today_dt - timedelta(days=30), max_value=today_dt)
         with d_col2:
             end_entry_date = st.date_input("Entry To Date", value=today_dt, max_value=today_dt)
+        if start_entry_date is None:
+            start_entry_date = today_dt - timedelta(days=30)
+        if end_entry_date is None:
+            end_entry_date = today_dt
         entry_start = datetime.combine(start_entry_date, datetime.min.time())
         entry_end = datetime.combine(end_entry_date, datetime.max.time())
 
@@ -1652,7 +1686,7 @@ with tab_bt:
             status = st.empty()
             bt_state = {"api": 0, "trades": [], "errs": []}
             t0 = time.time()
-            LIMITER.retries = LIMITER.failures = 0
+            LIMITER.retries = LIMITER.failures = LIMITER.auth_errors = 0
 
             def bt_progress(n, res):
                 sym, called, trades, err = res
@@ -1667,6 +1701,8 @@ with tab_bt:
             run_pool(eligible, bt_work, bt_progress)
             msg = (f"Backtest complete in {time.time() - t0:.0f}s: {len(bt_state['trades'])} trades "
                    f"({bt_state['api']} downloaded, {len(eligible) - bt_state['api']} from cache).")
+            if LIMITER.auth_errors:
+                st.error(f"DhanHQ returned {LIMITER.auth_errors} authentication error(s) (HTTP 401/403). Your Access Token may be expired or invalid—please generate a fresh token and retry.")
             if LIMITER.retries or LIMITER.failures:
                 msg += f" Rate-limit retries: {LIMITER.retries}, failed requests: {LIMITER.failures}."
             status.success(msg)
@@ -1729,10 +1765,12 @@ with tab_bt:
             "Net P&L (₹)": st.column_config.NumberColumn("Net P&L (₹)", format="%.2f"),
         }
         if len(df_bt) <= MAX_STYLED_ROWS:
-            shown = df_bt.style.map(
+            _style_fn = (
                 lambda v: "color: #10b981; font-weight: bold;" if "Successful" in str(v) and "Unsuccessful" not in str(v)
-                else ("color: #ef4444; font-weight: bold;" if "Unsuccessful" in str(v) else ""),
-                subset=["Status"])
+                else ("color: #ef4444; font-weight: bold;" if "Unsuccessful" in str(v) else "")
+            )
+            styler = df_bt.style
+            shown = styler.map(_style_fn, subset=["Status"]) if hasattr(styler, "map") else styler.applymap(_style_fn, subset=["Status"])
         else:
             shown = df_bt
             st.caption(f"Row colouring disabled for large ledgers (> {MAX_STYLED_ROWS} rows) to keep the page fast.")
