@@ -960,6 +960,251 @@ def detect_live_demand_zones(df, symbol, cmp, min_price=60.0, base_ratio_max=0.4
     return surviving[:2]
 
 
+def build_monthly_bars(df_d):
+    """Aggregates daily OHLCV into completed calendar Monthly candles (IST-aware)
+    and returns (df_monthly_closed, df_running_month_daily)."""
+    if df_d is None or df_d.empty:
+        return None, pd.DataFrame()
+    month_key = df_d.index.year * 100 + df_d.index.month
+    grouped = df_d.groupby(month_key).agg({
+        "Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"
+    }).dropna(subset=["Open", "Close"])
+    if grouped.empty:
+        return None, pd.DataFrame()
+    last_dates = df_d.index.to_series().groupby(month_key).max()
+    grouped.index = pd.DatetimeIndex(last_dates.tolist())
+    grouped.index.name = None
+
+    # Exclude the incomplete current running calendar month from pattern formation
+    now_ist = get_ist_now()
+    last_ts = grouped.index[-1]
+    if last_ts.year == now_ist.year and last_ts.month == now_ist.month:
+        grouped = grouped.iloc[:-1]
+
+    if grouped.empty:
+        return None, df_d
+    df_running = df_d[df_d.index > grouped.index[-1]]
+    return grouped, df_running
+
+
+def extract_monthly_demand_zones(df_m, df_running, cmp,
+                                 max_bases=3, base_ratio_max=0.50,
+                                 legin_ratio_min=0.50, legin_size_ratio=0.35,
+                                 legout_ratio_min=0.55, bo_pct=0.01,
+                                 min_move_pct=8.0, allow_pause=True,
+                                 require_untested=True):
+    """Finds valid Monthly Demand Zones (1 to max_bases base candles) and checks
+    both invalidation and untested status across subsequent closed months and the running month."""
+    if df_m is None or len(df_m) < 4:
+        return []
+
+    o = df_m['Open'].to_numpy(dtype=float)
+    h = df_m['High'].to_numpy(dtype=float)
+    l = df_m['Low'].to_numpy(dtype=float)
+    c = df_m['Close'].to_numpy(dtype=float)
+    n = len(df_m)
+
+    rng = h - l
+    rng = np.where(rng == 0, np.nan, rng)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        ratio = np.abs(c - o) / rng
+        is_leg_in = ratio > legin_ratio_min
+        is_base = ratio < base_ratio_max
+        is_lo = (c > o) & (ratio > legout_ratio_min)
+
+    run_lows = df_running['Low'].to_numpy(dtype=float) if (df_running is not None and not df_running.empty) else np.array([], dtype=float)
+    run_closes = df_running['Close'].to_numpy(dtype=float) if (df_running is not None and not df_running.empty) else np.array([], dtype=float)
+
+    zones = []
+    max_b = max(1, min(3, int(max_bases)))
+
+    for i in range(2, n):
+        if not is_lo[i]:
+            continue
+
+        matched_bc = 0
+        for bc in range(1, max_b + 1):
+            legin_idx = i - bc - 1
+            if legin_idx < 0:
+                break
+            if is_leg_in[legin_idx] and all(is_base[i - k] for k in range(1, bc + 1)):
+                matched_bc = bc
+                break
+
+        if matched_bc == 0:
+            continue
+
+        legin_idx = i - matched_bc - 1
+        base_start = i - matched_bc
+        base_end = i - 1
+
+        legin_range = rng[legin_idx]
+        first_lo_range = rng[i]
+        if np.isnan(legin_range) or np.isnan(first_lo_range) or legin_range < legin_size_ratio * first_lo_range:
+            continue
+
+        base_high = float(np.max(h[base_start:i]))
+        if c[i] < base_high * (1.0 + bo_pct):
+            continue
+
+        proximal = float(np.max(np.maximum(o[base_start:i], c[base_start:i])))
+        distal = float(np.min(l[base_start:i]))
+        if proximal <= 0 or distal <= 0 or proximal <= distal:
+            continue
+
+        curr = i
+        total_legouts = 1
+        pause_used = False
+        while curr + 1 < n:
+            if is_lo[curr + 1]:
+                curr += 1
+                total_legouts += 1
+            elif allow_pause and not pause_used and is_base[curr + 1] and (curr + 2 < n) and is_lo[curr + 2]:
+                curr += 2
+                total_legouts += 1
+                pause_used = True
+            else:
+                break
+
+        base_close = c[base_end]
+        pct_move = ((c[curr] - base_close) / base_close) * 100.0
+        if pct_move < min_move_pct:
+            continue
+
+        # Invalidation check: never closed below Monthly Distal after formation
+        post_closes = c[i + 1:] if (i + 1 < n) else np.array([], dtype=float)
+        post_lows = l[i + 1:] if (i + 1 < n) else np.array([], dtype=float)
+        if (post_closes.size > 0 and (post_closes < distal).any()) or (run_closes.size > 0 and (run_closes < distal).any()) or cmp < distal:
+            continue
+
+        # Tested check: touched or dipped into Monthly Proximal after formation
+        was_tested = (
+            (post_lows.size > 0 and (post_lows <= proximal).any())
+            or (run_lows.size > 0 and (run_lows <= proximal).any())
+            or (cmp <= proximal)
+        )
+        if require_untested and was_tested:
+            continue
+
+        if matched_bc == 1:
+            base_label = df_m.index[base_end].strftime('%Y-%b')
+        else:
+            base_label = f"{df_m.index[base_start].strftime('%Y-%b')} to {df_m.index[base_end].strftime('%Y-%b')}"
+
+        zones.append({
+            "m_base_date": base_label,
+            "m_proximal": round(proximal, 2),
+            "m_distal": round(distal, 2),
+            "m_legouts": f"{total_legouts} (incl. pause)" if pause_used else str(total_legouts),
+            "m_move": round(pct_move, 2),
+            "m_status": "Untested" if not was_tested else "Intact (Tapped)"
+        })
+
+    return zones
+
+
+def detect_daily_in_monthly_zones(df_d, symbol, cmp, min_price=60.0,
+                                  d_base_ratio_max=0.40, d_leg_ratio_min=0.65,
+                                  d_bo_pct=0.01, d_min_move_pct=7.0,
+                                  d_gap_up_pct=0.015, d_buffer_pct=0.0025,
+                                  allow_pause=True,
+                                  m_max_bases=3, m_base_ratio_max=0.50,
+                                  m_legin_ratio_min=0.50, m_legin_size_ratio=0.35,
+                                  m_legout_ratio_min=0.55, m_bo_pct=0.01,
+                                  m_min_move_pct=8.0, require_untested_monthly=True,
+                                  max_above_pct=5.0):
+    """Finds untested Daily DZs lying either within a valid Monthly DZ
+    (Monthly Distal <= Daily Distal < Daily Proximal <= Monthly Proximal)
+    or with Daily Proximal up to max_above_pct% above Monthly Proximal."""
+    if df_d is None or len(df_d) < 30 or pd.isna(cmp) or cmp <= min_price:
+        return []
+
+    df_m, df_running = build_monthly_bars(df_d)
+    if df_m is None or len(df_m) < 4:
+        return []
+
+    monthly_zones = extract_monthly_demand_zones(
+        df_m, df_running, cmp,
+        max_bases=m_max_bases, base_ratio_max=m_base_ratio_max,
+        legin_ratio_min=m_legin_ratio_min, legin_size_ratio=m_legin_size_ratio,
+        legout_ratio_min=m_legout_ratio_min, bo_pct=m_bo_pct,
+        min_move_pct=m_min_move_pct, allow_pause=allow_pause,
+        require_untested=require_untested_monthly
+    )
+    if not monthly_zones:
+        return []
+
+    # Extract ALL surviving untested Daily DZs (not truncated to top 2)
+    special_dates = get_special_session_dates(df_d, check_start_time=False)
+    daily_patterns = extract_all_valid_dz_patterns(
+        df_d, min_price, d_base_ratio_max, d_leg_ratio_min, d_bo_pct,
+        d_min_move_pct, d_gap_up_pct, allow_pause, is_intraday=False,
+        excluded_dates=special_dates
+    )
+    if not daily_patterns:
+        return []
+
+    d_lows = df_d['Low'].to_numpy(dtype=float)
+    d_closes = df_d['Close'].to_numpy(dtype=float)
+    n_d = len(df_d)
+
+    confluences = []
+    for dp in daily_patterns:
+        i = dp["first_legout_idx"]
+        d_prox, d_dist = dp["proximal"], dp["distal"]
+        tripwire = d_prox * (1.0 + d_buffer_pct)
+
+        if i + 1 < n_d:
+            if (d_closes[i + 1:] < d_dist).any() or (d_lows[i + 1:] <= tripwire).any():
+                continue
+        if cmp < d_dist or cmp <= tripwire:
+            continue
+
+        # Match this untested Daily DZ against all valid Monthly DZs
+        best_match = None
+        for mz in monthly_zones:
+            m_prox, m_dist = mz["m_proximal"], mz["m_distal"]
+            if d_dist < m_dist:
+                continue  # Daily SL lies below Monthly Distal floor
+            offset_pct = ((d_prox - m_prox) / m_prox) * 100.0
+            if d_prox <= m_prox:
+                align_cat = "Inside Monthly DZ"
+                align_label = "Inside Monthly DZ"
+                rank_key = (0 if mz["m_status"] == "Untested" else 1, 0, abs(offset_pct))
+            elif offset_pct <= max_above_pct:
+                align_cat = "Above Monthly Prox"
+                align_label = f"Above M-Prox (+{offset_pct:.2f}%)"
+                rank_key = (0 if mz["m_status"] == "Untested" else 1, 1, offset_pct)
+            else:
+                continue
+
+            if best_match is None or rank_key < best_match[0]:
+                best_match = (rank_key, mz, align_cat, align_label, offset_pct)
+
+        if best_match is not None:
+            _, mz, align_cat, align_label, offset_pct = best_match
+            req_fall = ((cmp - d_prox) / cmp) * 100.0
+            confluences.append({
+                "Gfinance ticket": f"NSE:{symbol}",
+                "CMP": round(cmp, 2),
+                "Alignment": align_label,
+                "_align_cat": align_cat,
+                "Offset vs M-Prox %": round(offset_pct, 2),
+                "Daily Base Date": dp["base_date"],
+                "Daily Proximal": round(d_prox, 2),
+                "Daily Distal": round(d_dist, 2),
+                "Daily Legout / Move": f"{dp['legout_candles']} / {dp['pct_move']}%",
+                "Monthly Base Date": mz["m_base_date"],
+                "Monthly Proximal": mz["m_proximal"],
+                "Monthly Distal": mz["m_distal"],
+                "Monthly Status": mz["m_status"],
+                "Required fall %": round(req_fall, 2)
+            })
+
+    confluences.sort(key=lambda x: x["Required fall %"])
+    return confluences[:2]
+
+
 # -------------------------------------------------------------
 # 4. CHRONOLOGICAL BACKTESTER (numpy scans instead of per-row iterrows)
 # -------------------------------------------------------------
@@ -1500,7 +1745,7 @@ UNIVERSE_OPTIONS = [
 ]
 selected_universe = st.sidebar.selectbox(
     "Select Stock Universe", UNIVERSE_OPTIONS, index=1,
-    help="Applies across Daily Scanner, 125-Min Scanner, and Backtester."
+    help="Applies across Daily Scanner, 125-Min Scanner, Daily-in-Monthly Confluence, and Backtester."
 )
 
 default_min_price = 100.0 if selected_universe.startswith("All Nifty") else 60.0
@@ -1618,13 +1863,14 @@ def run_zone_scan(fetch_fn, is_intraday, bo_pct, move_pct, label):
 st.title("🎯 NSE Demand Zone Engine (Smart Delta-Cache + Backtester)")
 st.caption(f"Universe: **{selected_universe}** (CMP > ₹{min_cmp:.0f}) • Zero-Redundancy Incremental Cache • Gap-Up (≥{gap_up_min_pct}%) Rule")
 
-for key in ("daily_results", "m125_results", "bt_results"):
+for key in ("daily_results", "m125_results", "confluence_results", "bt_results"):
     if key not in st.session_state:
         st.session_state[key] = pd.DataFrame()
 
-tab_daily, tab_125m, tab_bt = st.tabs([
+tab_daily, tab_125m, tab_conf, tab_bt = st.tabs([
     "📅 Daily Demand Zones (1D)",
     "⏱️ 125-Min Demand Zones (125m)",
+    "🏔️ Daily-in-Monthly Confluence (1D + 1M)",
     "🧪 Strategy Backtester (Daily & 125m)"
 ])
 
@@ -1736,7 +1982,201 @@ with tab_125m:
         st.info("Select your Stock Universe in the sidebar and click **'⚡ Scan 125-Min Demand Zones'**.")
 
 # =============================================================
-# TAB 3: STRATEGY BACKTESTER
+# TAB 3: DAILY-IN-MONTHLY CONFLUENCE (1D + 1M)
+# =============================================================
+with tab_conf:
+    st.subheader("🏔️ Daily DZ Inside / Up To +5% Above Monthly DZ")
+    st.caption(
+        f"Finds stocks with a strict untested **Daily Demand Zone** lying either **within a valid Monthly DZ** "
+        f"(`M-Distal ≤ D-Distal < D-Proximal ≤ M-Proximal`) or with its **Daily Proximal up to X% above the Monthly Proximal**. "
+        f"Uses the incremental Daily cache (resampled to completed Monthly candles)."
+    )
+
+    mc1, mc2, mc3, mc4 = st.columns([1.1, 1.1, 1.2, 1.4])
+    with mc1:
+        conf_years = st.selectbox("Monthly/Daily Lookback", [10, 15, 5], index=0, format_func=lambda x: f"{x} Years", key="conf_years")
+        conf_max_above = st.number_input("Max Daily Prox Above M-Prox (%)", min_value=0.0, max_value=25.0, value=5.0, step=0.5, key="conf_max_above")
+    with mc2:
+        conf_d_bo = st.number_input("Daily Breakout ≥ %", value=1.0, step=0.25, key="conf_d_bo")
+        conf_d_move = st.number_input("Daily Min Move ≥ %", value=7.0, step=0.5, key="conf_d_move")
+    with mc3:
+        conf_m_bases = st.selectbox("Max Monthly Base Candles", [3, 2, 1], index=0, key="conf_m_bases")
+        conf_m_untested = st.checkbox(
+            "Require 100% Untested Monthly DZ", value=True, key="conf_m_untested",
+            help="On = Monthly DZ must never have been tapped. Off = also includes intact Monthly DZs that were tapped without closing below Monthly Distal and produced a fresh Daily DZ bounce."
+        )
+    with mc4:
+        st.write("")
+        st.write("")
+        run_conf = st.button("🏔️ Scan Daily + Monthly Confluence", type="primary", use_container_width=True)
+
+    with st.expander("⚙️ Monthly Demand Zone Quality Thresholds (MTFA Relaxed Defaults)"):
+        mr1, mr2, mr3, mr4, mr5 = st.columns(5)
+        with mr1:
+            conf_m_base_pct = st.number_input("Monthly Base Body < %", value=50.0, step=5.0, key="conf_m_base_pct")
+        with mr2:
+            conf_m_legin_pct = st.number_input("Monthly Leg-In Body > %", value=50.0, step=5.0, key="conf_m_legin_pct")
+        with mr3:
+            conf_m_legout_pct = st.number_input("Monthly Leg-Out Body > %", value=55.0, step=5.0, key="conf_m_legout_pct")
+        with mr4:
+            conf_m_bo_pct = st.number_input("Monthly Breakout ≥ %", value=1.0, step=0.5, key="conf_m_bo_pct")
+        with mr5:
+            conf_m_move_pct = st.number_input("Monthly Min Move ≥ %", value=8.0, step=1.0, key="conf_m_move_pct")
+
+    if run_conf:
+        if not dhan_client_id or not dhan_access_token:
+            st.error("Please enter your **Dhan Client ID** and **Dhan Access Token** in the left sidebar.")
+        else:
+            scan_universe = mapped_stocks[:max_stocks]
+            sec_ids = [sid for _, sid in scan_universe]
+            with st.spinner("Fetching live LTP quotes from DhanHQ & filtering by CMP..."):
+                ltp_map = fetch_dhan_ltp_batch(sec_ids, dhan_client_id, dhan_access_token)
+            eligible = eligible_by_price(scan_universe, ltp_map, min_cmp)
+            total = max(1, len(eligible))
+
+            now_dt = get_ist_now()
+            from_dt = now_dt - timedelta(days=int(conf_years * 365 + 45))
+
+            conf_kw = dict(
+                min_price=min_cmp,
+                d_base_ratio_max=base_body_pct / 100.0,
+                d_leg_ratio_min=leg_body_pct / 100.0,
+                d_bo_pct=conf_d_bo / 100.0,
+                d_min_move_pct=conf_d_move,
+                d_gap_up_pct=gap_up_min_pct / 100.0,
+                d_buffer_pct=test_buffer_pct / 100.0,
+                allow_pause=allow_pause_candle,
+                m_max_bases=conf_m_bases,
+                m_base_ratio_max=conf_m_base_pct / 100.0,
+                m_legin_ratio_min=conf_m_legin_pct / 100.0,
+                m_legin_size_ratio=0.35,
+                m_legout_ratio_min=conf_m_legout_pct / 100.0,
+                m_bo_pct=conf_m_bo_pct / 100.0,
+                m_min_move_pct=conf_m_move_pct,
+                require_untested_monthly=conf_m_untested,
+                max_above_pct=conf_max_above
+            )
+
+            def conf_work(item):
+                sym, sid = item
+                try:
+                    df_d, called = fetch_dhan_daily_incremental(sid, dhan_access_token, from_dt, now_dt)
+                    hits = []
+                    if df_d is not None and not df_d.empty:
+                        live = ltp_map.get(sid)
+                        cmp_ = live if live is not None else float(df_d['Close'].iloc[-1])
+                        if cmp_ > min_cmp:
+                            hits = detect_daily_in_monthly_zones(df_d, sym, cmp_, **conf_kw)
+                    return sym, called, hits, None
+                except Exception as e:
+                    return sym, False, [], f"{sym}: {e}"
+
+            progress = st.progress(0.0)
+            status = st.empty()
+            c_state = {"api": 0, "hits": [], "errs": []}
+            t0 = time.time()
+            LIMITER.retries = LIMITER.failures = LIMITER.auth_errors = 0
+
+            def conf_progress(n, res):
+                sym, called, hits, err = res
+                c_state["api"] += 1 if called else 0
+                c_state["hits"].extend(hits)
+                if err:
+                    c_state["errs"].append(err)
+                if n % 5 == 0 or n == total:
+                    progress.progress(min(1.0, n / total))
+                    status.text(f"Confluence scan: {n}/{total} done • {len(c_state['hits'])} matches • {c_state['api']} API downloads • {time.time() - t0:.0f}s")
+
+            run_pool(eligible, conf_work, conf_progress)
+            msg = (f"Daily-in-Monthly scan complete in {time.time() - t0:.0f}s: {len(c_state['hits'])} confluence zones "
+                   f"({c_state['api']} downloaded, {len(eligible) - c_state['api']} from cache).")
+            if LIMITER.auth_errors:
+                st.error(f"DhanHQ returned {LIMITER.auth_errors} authentication error(s) (HTTP 401/403). Your Access Token may be expired or invalid—please generate a fresh token and retry.")
+            if LIMITER.retries or LIMITER.failures:
+                msg += f" Rate-limit retries: {LIMITER.retries}, failed requests: {LIMITER.failures}."
+            status.success(msg)
+            if c_state["errs"]:
+                st.warning(f"{len(c_state['errs'])} stocks errored, e.g. {c_state['errs'][0]}")
+            st.session_state.confluence_results = pd.DataFrame(c_state["hits"])
+
+    if not st.session_state.confluence_results.empty:
+        df_conf_all = st.session_state.confluence_results.sort_values(by="Required fall %", ascending=True).reset_index(drop=True)
+        n_inside = int((df_conf_all["_align_cat"] == "Inside Monthly DZ").sum())
+        n_above = int((df_conf_all["_align_cat"] == "Above Monthly Prox").sum())
+
+        k1, k2, k3, k4 = st.columns(4)
+        k1.markdown(f'<div class="metric-box"><div class="metric-val">{len(df_conf_all)}</div><div class="metric-lbl">Total Confluence Setups</div></div>', unsafe_allow_html=True)
+        k2.markdown(f'<div class="metric-box"><div class="metric-val win-text">{n_inside}</div><div class="metric-lbl">Inside Monthly DZ</div></div>', unsafe_allow_html=True)
+        k3.markdown(f'<div class="metric-box"><div class="metric-val">{n_above}</div><div class="metric-lbl">0–{conf_max_above:g}% Above M-Prox</div></div>', unsafe_allow_html=True)
+        k4.markdown(f'<div class="metric-box"><div class="metric-val">{df_conf_all.iloc[0]["Gfinance ticket"]} ({df_conf_all.iloc[0]["Required fall %"]:.2f}%)</div><div class="metric-lbl">Closest to Daily Entry</div></div>', unsafe_allow_html=True)
+
+        align_filter = st.radio(
+            "Filter Alignment",
+            ["All Confluence Setups", "Inside Monthly DZ only", f"0–{conf_max_above:g}% Above Monthly Prox only"],
+            horizontal=True,
+            key="conf_align_filter"
+        )
+        if align_filter == "Inside Monthly DZ only":
+            df_conf = df_conf_all[df_conf_all["_align_cat"] == "Inside Monthly DZ"].reset_index(drop=True)
+        elif align_filter.startswith("0–"):
+            df_conf = df_conf_all[df_conf_all["_align_cat"] == "Above Monthly Prox"].reset_index(drop=True)
+        else:
+            df_conf = df_conf_all
+
+        conf_cols = [
+            "Gfinance ticket", "CMP", "Alignment", "Offset vs M-Prox %",
+            "Daily Base Date", "Daily Proximal", "Daily Distal", "Daily Legout / Move",
+            "Monthly Base Date", "Monthly Proximal", "Monthly Distal", "Monthly Status",
+            "Required fall %"
+        ]
+        conf_colcfg = {
+            "CMP": st.column_config.NumberColumn("CMP (₹)", format="%.2f"),
+            "Offset vs M-Prox %": st.column_config.NumberColumn("Offset vs M-Prox (%)", format="%.2f"),
+            "Daily Proximal": st.column_config.NumberColumn("Daily Prox (₹)", format="%.2f"),
+            "Daily Distal": st.column_config.NumberColumn("Daily Dist (₹)", format="%.2f"),
+            "Monthly Proximal": st.column_config.NumberColumn("Monthly Prox (₹)", format="%.2f"),
+            "Monthly Distal": st.column_config.NumberColumn("Monthly Dist (₹)", format="%.2f"),
+            "Required fall %": st.column_config.NumberColumn("Required fall (%)", format="%.2f"),
+        }
+
+        st.markdown("### 📋 Daily-in-Monthly Confluence Watchlist")
+        if not df_conf.empty:
+            st.dataframe(df_conf[conf_cols], column_config=conf_colcfg, use_container_width=True, height=460, hide_index=True)
+
+            def _conf_tsv(df_s):
+                lines = ["\t".join(conf_cols)]
+                for r_i, r in df_s.iterrows():
+                    rn = r_i + 2
+                    lines.append(
+                        f"{r['Gfinance ticket']}\t=GOOGLEFINANCE(A{rn}, \"price\")\t{r['Alignment']}\t"
+                        f"{r['Offset vs M-Prox %']}\t{r['Daily Base Date']}\t{r['Daily Proximal']}\t"
+                        f"{r['Daily Distal']}\t{r['Daily Legout / Move']}\t{r['Monthly Base Date']}\t"
+                        f"{r['Monthly Proximal']}\t{r['Monthly Distal']}\t{r['Monthly Status']}\t=(B{rn}-F{rn})/B{rn}"
+                    )
+                return "\n".join(lines)
+
+            dl1, dl2 = st.columns(2)
+            with dl1:
+                st.download_button(
+                    "📥 Download Confluence CSV",
+                    data=df_conf[conf_cols].to_csv(index=False).encode("utf-8"),
+                    file_name=f"Dhan_Daily_in_Monthly_DZ_{selected_universe.split()[0]}_{datetime.now().strftime('%Y-%m-%d')}.csv",
+                    mime="text/csv", use_container_width=True
+                )
+            with dl2:
+                st.download_button(
+                    "📋 Download Google Sheets TSV (Confluence)",
+                    data=_conf_tsv(df_conf),
+                    file_name="Dhan_Daily_in_Monthly_GoogleSheets.tsv",
+                    mime="text/tab-separated-values", use_container_width=True
+                )
+        else:
+            st.info("No setups match the selected alignment filter.")
+    else:
+        st.info("Select your Stock Universe in the sidebar and click **'🏔️ Scan Daily + Monthly Confluence'**.")
+
+# =============================================================
+# TAB 4: STRATEGY BACKTESTER
 # =============================================================
 with tab_bt:
     st.subheader("🧪 Chronological Strategy Backtester (Daily & 125-Min)")
