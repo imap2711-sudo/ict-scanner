@@ -753,12 +753,12 @@ def fetch_dhan_1m_for_date(security_id, access_token, target_date):
     return None, True
 
 
-def build_125m_bars(df_25):
-    """
-    Session-aligned 125-minute candles: every trading day is cut at 09:15, 11:20, 13:25.
-    (pandas resample('125min') runs one continuous grid across days, and 1440 min is not a
-    multiple of 125, so the grid drifts each day and bars get labelled e.g. 07:30 or 11:40.)
-    """
+def _build_session_bars(df_25, bar_mins):
+    """Session-aligned NSE intraday bars built from 25m candles (375m session: 09:15 to 15:30 IST).
+    bar_mins=75  -> 5 bars/day: 09:15, 10:30, 11:45, 13:00, 14:15
+    bar_mins=125 -> 3 bars/day: 09:15, 11:20, 13:25"""
+    if df_25 is None or df_25.empty:
+        return None
     ts = df_25.index
     mins = np.asarray(ts.hour * 60 + ts.minute) - (9 * 60 + 15)
     keep = (mins >= 0) & (mins < 375)
@@ -766,12 +766,22 @@ def build_125m_bars(df_25):
     mins = mins[keep]
     if df_25.empty:
         return None
-    edge = df_25.index.normalize() + pd.to_timedelta(9 * 60 + 15 + (mins // 125) * 125, unit="m")
+    edge = df_25.index.normalize() + pd.to_timedelta(9 * 60 + 15 + (mins // bar_mins) * bar_mins, unit="m")
     out = df_25.groupby(edge).agg({
         "Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"
     }).dropna(subset=["Open", "Close"])
     out.index.name = None
     return out
+
+
+def build_125m_bars(df_25):
+    """Session-aligned 125-minute candles: 09:15, 11:20, 13:25 IST."""
+    return _build_session_bars(df_25, 125)
+
+
+def build_75m_bars(df_25):
+    """Session-aligned 75-minute candles: 09:15, 10:30, 11:45, 13:00, 14:15 IST."""
+    return _build_session_bars(df_25, 75)
 
 
 # -------------------------------------------------------------
@@ -1203,6 +1213,270 @@ def detect_daily_in_monthly_zones(df_d, symbol, cmp, min_price=60.0,
 
     confluences.sort(key=lambda x: x["Required fall %"])
     return confluences[:2]
+
+
+def build_weekly_bars(df_d):
+    """Aggregates daily OHLCV into completed calendar NSE Weekly candles (Mon-Sun anchored, IST-aware)
+    and returns (df_weekly_closed, df_running_week_daily)."""
+    if df_d is None or df_d.empty:
+        return None, pd.DataFrame()
+    week_start = df_d.index.normalize() - pd.to_timedelta(df_d.index.weekday, unit="D")
+    grouped = df_d.groupby(week_start).agg({
+        "Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"
+    }).dropna(subset=["Open", "Close"])
+    if grouped.empty:
+        return None, pd.DataFrame()
+    last_dates = df_d.index.to_series().groupby(week_start).max()
+    grouped.index = pd.DatetimeIndex(last_dates.tolist())
+    grouped.index.name = None
+
+    # Exclude the incomplete current running week from Weekly pattern formation
+    now_ist = get_ist_now()
+    curr_week_mon = now_ist.date() - timedelta(days=now_ist.weekday())
+    last_bar_date = grouped.index[-1].date()
+    last_bar_mon = last_bar_date - timedelta(days=last_bar_date.weekday())
+    week_still_running = (
+        (now_ist.weekday() < 4)
+        or (now_ist.weekday() == 4 and (now_ist.hour * 60 + now_ist.minute) < (15 * 60 + 30))
+    )
+    if last_bar_mon == curr_week_mon and week_still_running:
+        grouped = grouped.iloc[:-1]
+
+    if grouped.empty:
+        return None, df_d
+    df_running = df_d[df_d.index > grouped.index[-1]]
+    return grouped, df_running
+
+
+def extract_weekly_demand_zones(df_w, df_running, cmp,
+                                max_bases=2, base_ratio_max=0.45,
+                                legin_ratio_min=0.55, legin_size_ratio=0.40,
+                                legout_ratio_min=0.60, bo_pct=0.02,
+                                min_move_pct=10.0, allow_pause=True,
+                                require_untested=True):
+    """Finds valid Weekly Demand Zones (1 to max_bases base candles) and checks
+    invalidation and untested status across subsequent closed weeks and the running week."""
+    if df_w is None or len(df_w) < 4:
+        return []
+
+    o = df_w['Open'].to_numpy(dtype=float)
+    h = df_w['High'].to_numpy(dtype=float)
+    l = df_w['Low'].to_numpy(dtype=float)
+    c = df_w['Close'].to_numpy(dtype=float)
+    n = len(df_w)
+
+    rng = h - l
+    rng = np.where(rng == 0, np.nan, rng)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        ratio = np.abs(c - o) / rng
+        is_leg_in = ratio > legin_ratio_min
+        is_base = ratio < base_ratio_max
+        is_lo = (c > o) & (ratio > legout_ratio_min)
+
+    run_lows = df_running['Low'].to_numpy(dtype=float) if (df_running is not None and not df_running.empty) else np.array([], dtype=float)
+    run_closes = df_running['Close'].to_numpy(dtype=float) if (df_running is not None and not df_running.empty) else np.array([], dtype=float)
+
+    zones = []
+    max_b = max(1, min(3, int(max_bases)))
+
+    for i in range(2, n):
+        if not is_lo[i]:
+            continue
+
+        matched_bc = 0
+        for bc in range(1, max_b + 1):
+            legin_idx = i - bc - 1
+            if legin_idx < 0:
+                break
+            if is_leg_in[legin_idx] and all(is_base[i - k] for k in range(1, bc + 1)):
+                matched_bc = bc
+                break
+
+        if matched_bc == 0:
+            continue
+
+        legin_idx = i - matched_bc - 1
+        base_start = i - matched_bc
+        base_end = i - 1
+
+        legin_range = rng[legin_idx]
+        first_lo_range = rng[i]
+        if np.isnan(legin_range) or np.isnan(first_lo_range) or legin_range < legin_size_ratio * first_lo_range:
+            continue
+
+        base_high = float(np.max(h[base_start:i]))
+        if c[i] < base_high * (1.0 + bo_pct):
+            continue
+
+        proximal = float(np.max(np.maximum(o[base_start:i], c[base_start:i])))
+        distal = float(np.min(l[base_start:i]))
+        if proximal <= 0 or distal <= 0 or proximal <= distal:
+            continue
+
+        curr = i
+        total_legouts = 1
+        pause_used = False
+        while curr + 1 < n:
+            if is_lo[curr + 1]:
+                curr += 1
+                total_legouts += 1
+            elif allow_pause and not pause_used and is_base[curr + 1] and (curr + 2 < n) and is_lo[curr + 2]:
+                curr += 2
+                total_legouts += 1
+                pause_used = True
+            else:
+                break
+
+        base_close = c[base_end]
+        pct_move = ((c[curr] - base_close) / base_close) * 100.0
+        if pct_move < min_move_pct:
+            continue
+
+        # Invalidation check: never closed below Weekly Distal after formation
+        post_closes = c[i + 1:] if (i + 1 < n) else np.array([], dtype=float)
+        post_lows = l[i + 1:] if (i + 1 < n) else np.array([], dtype=float)
+        if (post_closes.size > 0 and (post_closes < distal).any()) or (run_closes.size > 0 and (run_closes < distal).any()) or cmp < distal:
+            continue
+
+        # Tested check: touched or dipped into Weekly Proximal after formation
+        was_tested = (
+            (post_lows.size > 0 and (post_lows <= proximal).any())
+            or (run_lows.size > 0 and (run_lows <= proximal).any())
+            or (cmp <= proximal)
+        )
+        if require_untested and was_tested:
+            continue
+
+        if matched_bc == 1:
+            base_label = df_w.index[base_end].strftime('%Y-%m-%d')
+        else:
+            base_label = f"{df_w.index[base_start].strftime('%Y-%m-%d')} to {df_w.index[base_end].strftime('%Y-%m-%d')}"
+
+        zones.append({
+            "w_base_date": base_label,
+            "w_proximal": round(proximal, 2),
+            "w_distal": round(distal, 2),
+            "w_legouts": f"{total_legouts} (incl. pause)" if pause_used else str(total_legouts),
+            "w_move": round(pct_move, 2),
+            "w_status": "Untested" if not was_tested else "Intact (Tapped)"
+        })
+
+    return zones
+
+
+def can_ltf_window_reach_weekly_zones(df_d, weekly_zones, ltf_from_dt, max_above_pct=5.0):
+    """Lossless pre-filter: returns False if Daily lows inside the LTF intraday lookback never traded
+    at or below the highest valid Weekly DZ ceiling (max_w_prox * (1 + max_above_pct/100)).
+    Avoids downloading 25m intraday data when confluence is mathematically impossible."""
+    if df_d is None or df_d.empty or not weekly_zones:
+        return False
+    ltf_from_ts = pd.Timestamp(ltf_from_dt.date()).tz_localize(IST)
+    sub_d = df_d[df_d.index >= ltf_from_ts]
+    if sub_d.empty:
+        return False
+    max_ceiling = max(wz["w_proximal"] for wz in weekly_zones) * (1.0 + max_above_pct / 100.0)
+    return float(sub_d["Low"].min()) <= max_ceiling
+
+
+def detect_ltf_in_weekly_zones(df_25, weekly_zones, symbol, cmp,
+                               ltf_list=("75m", "125m"),
+                               min_price=60.0,
+                               ltf_base_ratio_max=0.40, ltf_leg_ratio_min=0.65,
+                               bo_pct_75=0.005, move_pct_75=3.0,
+                               bo_pct_125=0.005, move_pct_125=3.5,
+                               ltf_gap_up_pct=0.015, ltf_buffer_pct=0.0025,
+                               allow_pause=True, max_above_pct=5.0):
+    """Finds untested 75m and/or 125m Demand Zones lying either within a valid Weekly DZ
+    (Weekly Distal <= LTF Distal < LTF Proximal <= Weekly Proximal)
+    or with LTF Proximal up to max_above_pct% above Weekly Proximal."""
+    if df_25 is None or df_25.empty or not weekly_zones or pd.isna(cmp) or cmp <= min_price:
+        return []
+
+    tf_specs = {
+        "75m": (build_75m_bars, bo_pct_75, move_pct_75),
+        "125m": (build_125m_bars, bo_pct_125, move_pct_125),
+    }
+
+    all_confluences = []
+    for tf_label in ltf_list:
+        if tf_label not in tf_specs:
+            continue
+        builder, bo_pct, move_pct = tf_specs[tf_label]
+        df_ltf = builder(df_25)
+        if df_ltf is None or len(df_ltf) < 5:
+            continue
+
+        special_dates = get_special_session_dates(df_ltf, check_start_time=True)
+        ltf_patterns = extract_all_valid_dz_patterns(
+            df_ltf, min_price, ltf_base_ratio_max, ltf_leg_ratio_min, bo_pct,
+            move_pct, ltf_gap_up_pct, allow_pause, is_intraday=True,
+            excluded_dates=special_dates
+        )
+        if not ltf_patterns:
+            continue
+
+        l_lows = df_ltf['Low'].to_numpy(dtype=float)
+        l_closes = df_ltf['Close'].to_numpy(dtype=float)
+        n_l = len(df_ltf)
+
+        tf_hits = []
+        for lp in ltf_patterns:
+            i = lp["first_legout_idx"]
+            l_prox, l_dist = lp["proximal"], lp["distal"]
+            tripwire = l_prox * (1.0 + ltf_buffer_pct)
+
+            if i + 1 < n_l:
+                if (l_closes[i + 1:] < l_dist).any() or (l_lows[i + 1:] <= tripwire).any():
+                    continue
+            if cmp < l_dist or cmp <= tripwire:
+                continue
+
+            best_match = None
+            for wz in weekly_zones:
+                w_prox, w_dist = wz["w_proximal"], wz["w_distal"]
+                if l_dist < w_dist:
+                    continue  # LTF SL lies below Weekly Distal floor
+                offset_pct = ((l_prox - w_prox) / w_prox) * 100.0
+                if l_prox <= w_prox:
+                    align_cat = "Inside Weekly DZ"
+                    align_label = "Inside Weekly DZ"
+                    rank_key = (0 if wz["w_status"] == "Untested" else 1, 0, abs(offset_pct))
+                elif offset_pct <= max_above_pct:
+                    align_cat = "Above Weekly Prox"
+                    align_label = f"Above W-Prox (+{offset_pct:.2f}%)"
+                    rank_key = (0 if wz["w_status"] == "Untested" else 1, 1, offset_pct)
+                else:
+                    continue
+
+                if best_match is None or rank_key < best_match[0]:
+                    best_match = (rank_key, wz, align_cat, align_label, offset_pct)
+
+            if best_match is not None:
+                _, wz, align_cat, align_label, offset_pct = best_match
+                req_fall = ((cmp - l_prox) / cmp) * 100.0
+                tf_hits.append({
+                    "Gfinance ticket": f"NSE:{symbol}",
+                    "LTF": tf_label,
+                    "CMP": round(cmp, 2),
+                    "Alignment": align_label,
+                    "_align_cat": align_cat,
+                    "Offset vs W-Prox %": round(offset_pct, 2),
+                    "LTF Base Date": lp["base_date"],
+                    "LTF Proximal": round(l_prox, 2),
+                    "LTF Distal": round(l_dist, 2),
+                    "LTF Legout / Move": f"{lp['legout_candles']} / {lp['pct_move']}%",
+                    "Weekly Base Date": wz["w_base_date"],
+                    "Weekly Proximal": wz["w_proximal"],
+                    "Weekly Distal": wz["w_distal"],
+                    "Weekly Status": wz["w_status"],
+                    "Required fall %": round(req_fall, 2)
+                })
+
+        tf_hits.sort(key=lambda x: x["Required fall %"])
+        all_confluences.extend(tf_hits[:2])
+
+    all_confluences.sort(key=lambda x: x["Required fall %"])
+    return all_confluences
 
 
 # -------------------------------------------------------------
@@ -1745,7 +2019,7 @@ UNIVERSE_OPTIONS = [
 ]
 selected_universe = st.sidebar.selectbox(
     "Select Stock Universe", UNIVERSE_OPTIONS, index=1,
-    help="Applies across Daily Scanner, 125-Min Scanner, Daily-in-Monthly Confluence, and Backtester."
+    help="Applies across all Scanners, Confluence Tabs, and the Backtester."
 )
 
 default_min_price = 100.0 if selected_universe.startswith("All Nifty") else 60.0
@@ -1863,15 +2137,16 @@ def run_zone_scan(fetch_fn, is_intraday, bo_pct, move_pct, label):
 st.title("🎯 NSE Demand Zone Engine (Smart Delta-Cache + Backtester)")
 st.caption(f"Universe: **{selected_universe}** (CMP > ₹{min_cmp:.0f}) • Zero-Redundancy Incremental Cache • Gap-Up (≥{gap_up_min_pct}%) Rule")
 
-for key in ("daily_results", "m125_results", "confluence_results", "bt_results"):
+for key in ("daily_results", "m125_results", "confluence_results", "weekly_conf_results", "bt_results"):
     if key not in st.session_state:
         st.session_state[key] = pd.DataFrame()
 
-tab_daily, tab_125m, tab_conf, tab_bt = st.tabs([
-    "📅 Daily Demand Zones (1D)",
-    "⏱️ 125-Min Demand Zones (125m)",
-    "🏔️ Daily-in-Monthly Confluence (1D + 1M)",
-    "🧪 Strategy Backtester (Daily & 125m)"
+tab_daily, tab_125m, tab_conf, tab_wconf, tab_bt = st.tabs([
+    "📅 Daily DZ (1D)",
+    "⏱️ 125-Min DZ (125m)",
+    "🏔️ Monthly + Daily Confluence",
+    "🌊 Weekly + 75m/125m Confluence",
+    "🧪 Strategy Backtester"
 ])
 
 view_cols = ["Gfinance ticket", "CMP", "Base date", "Proximal", "Distal",
@@ -2176,7 +2451,264 @@ with tab_conf:
         st.info("Select your Stock Universe in the sidebar and click **'🏔️ Scan Daily + Monthly Confluence'**.")
 
 # =============================================================
-# TAB 4: STRATEGY BACKTESTER
+# TAB 4: WEEKLY + 75M / 125M CONFLUENCE
+# =============================================================
+with tab_wconf:
+    st.subheader("🌊 75-Min / 125-Min DZ Inside or Up To +5% Above Weekly DZ")
+    st.caption(
+        "Finds stocks with a strict untested **75m and/or 125m Demand Zone** lying either **within a valid Weekly DZ** "
+        "(`W-Distal ≤ LTF-Distal < LTF-Proximal ≤ W-Proximal`) or with its **LTF Proximal up to X% above the Weekly Proximal**. "
+        "Both 75m (5 bars/day) and 125m (3 bars/day) are built from your cached 25m data, and stocks whose recent price never approached a Weekly DZ skip 25m downloads automatically."
+    )
+
+    wc1, wc2, wc3, wc4 = st.columns([1.15, 1.15, 1.2, 1.4])
+    with wc1:
+        wconf_ltf_mode = st.selectbox(
+            "Lower Timeframe(s)",
+            ["Both 75m & 125m", "75-Min (75m) only", "125-Min (125m) only"],
+            index=0, key="wconf_ltf_mode"
+        )
+        wconf_max_above = st.number_input("Max LTF Prox Above W-Prox (%)", min_value=0.0, max_value=25.0, value=5.0, step=0.5, key="wconf_max_above")
+    with wc2:
+        wconf_w_years = st.selectbox("Weekly Lookback", [3, 5, 2, 10], index=0, format_func=lambda x: f"{x} Years", key="wconf_w_years")
+        wconf_ltf_days = st.selectbox("75m/125m Lookback", [90, 180, 365], index=0, format_func=lambda x: f"Last {x} Days", key="wconf_ltf_days")
+    with wc3:
+        wconf_w_bases = st.selectbox("Max Weekly Base Candles", [2, 3, 1], index=0, key="wconf_w_bases")
+        wconf_w_untested = st.checkbox(
+            "Require 100% Untested Weekly DZ", value=True, key="wconf_w_untested",
+            help="On = Weekly DZ must never have been tapped. Off = also includes intact Weekly DZs that were tapped without closing below Weekly Distal and formed a fresh 75m/125m DZ bounce."
+        )
+    with wc4:
+        st.write("")
+        st.write("")
+        run_wconf = st.button("🌊 Scan Weekly + 75m/125m Confluence", type="primary", use_container_width=True)
+
+    with st.expander("⚙️ Weekly & 75m/125m Quality Thresholds"):
+        st.markdown("**Weekly Demand Zone (HTF)**")
+        wr1, wr2, wr3, wr4, wr5 = st.columns(5)
+        with wr1:
+            wconf_w_base_pct = st.number_input("Weekly Base Body < %", value=45.0, step=5.0, key="wconf_w_base_pct")
+        with wr2:
+            wconf_w_legin_pct = st.number_input("Weekly Leg-In Body > %", value=55.0, step=5.0, key="wconf_w_legin_pct")
+        with wr3:
+            wconf_w_legout_pct = st.number_input("Weekly Leg-Out Body > %", value=60.0, step=5.0, key="wconf_w_legout_pct")
+        with wr4:
+            wconf_w_bo_pct = st.number_input("Weekly Breakout ≥ %", value=2.0, step=0.5, key="wconf_w_bo_pct")
+        with wr5:
+            wconf_w_move_pct = st.number_input("Weekly Min Move ≥ %", value=10.0, step=1.0, key="wconf_w_move_pct")
+
+        st.markdown("**75m / 125m Demand Zone (LTF Execution — uses sidebar Base/Leg/Gap-Up/Buffer rules)**")
+        lr1, lr2, lr3, lr4 = st.columns(4)
+        with lr1:
+            wconf_75_bo = st.number_input("75m Breakout ≥ %", value=0.5, step=0.1, key="wconf_75_bo")
+        with lr2:
+            wconf_75_move = st.number_input("75m Min Move ≥ %", value=3.0, step=0.25, key="wconf_75_move")
+        with lr3:
+            wconf_125_bo = st.number_input("125m Breakout ≥ %", value=0.5, step=0.1, key="wconf_125_bo")
+        with lr4:
+            wconf_125_move = st.number_input("125m Min Move ≥ %", value=3.5, step=0.25, key="wconf_125_move")
+
+    if run_wconf:
+        if not dhan_client_id or not dhan_access_token:
+            st.error("Please enter your **Dhan Client ID** and **Dhan Access Token** in the left sidebar.")
+        else:
+            scan_universe = mapped_stocks[:max_stocks]
+            sec_ids = [sid for _, sid in scan_universe]
+            with st.spinner("Fetching live LTP quotes from DhanHQ & filtering by CMP..."):
+                ltp_map = fetch_dhan_ltp_batch(sec_ids, dhan_client_id, dhan_access_token)
+            eligible = eligible_by_price(scan_universe, ltp_map, min_cmp)
+            total = max(1, len(eligible))
+
+            now_dt = get_ist_now()
+            w_from_dt = now_dt - timedelta(days=int(wconf_w_years * 365 + 21))
+            ltf_from_dt = now_dt - timedelta(days=int(wconf_ltf_days))
+
+            if wconf_ltf_mode == "75-Min (75m) only":
+                ltf_targets = ("75m",)
+            elif wconf_ltf_mode == "125-Min (125m) only":
+                ltf_targets = ("125m",)
+            else:
+                ltf_targets = ("75m", "125m")
+
+            w_kw = dict(
+                max_bases=wconf_w_bases,
+                base_ratio_max=wconf_w_base_pct / 100.0,
+                legin_ratio_min=wconf_w_legin_pct / 100.0,
+                legin_size_ratio=0.40,
+                legout_ratio_min=wconf_w_legout_pct / 100.0,
+                bo_pct=wconf_w_bo_pct / 100.0,
+                min_move_pct=wconf_w_move_pct,
+                allow_pause=allow_pause_candle,
+                require_untested=wconf_w_untested
+            )
+            ltf_kw = dict(
+                ltf_list=ltf_targets,
+                min_price=min_cmp,
+                ltf_base_ratio_max=base_body_pct / 100.0,
+                ltf_leg_ratio_min=leg_body_pct / 100.0,
+                bo_pct_75=wconf_75_bo / 100.0,
+                move_pct_75=wconf_75_move,
+                bo_pct_125=wconf_125_bo / 100.0,
+                move_pct_125=wconf_125_move,
+                ltf_gap_up_pct=gap_up_min_pct / 100.0,
+                ltf_buffer_pct=test_buffer_pct / 100.0,
+                allow_pause=allow_pause_candle,
+                max_above_pct=wconf_max_above
+            )
+
+            def wconf_work(item):
+                sym, sid = item
+                try:
+                    df_d, called_d = fetch_dhan_daily_incremental(sid, dhan_access_token, w_from_dt, now_dt)
+                    api_hit = bool(called_d)
+                    if df_d is None or len(df_d) < 30:
+                        return sym, api_hit, False, [], None
+                    live = ltp_map.get(sid)
+                    cmp_ = live if live is not None else float(df_d['Close'].iloc[-1])
+                    if cmp_ <= min_cmp:
+                        return sym, api_hit, False, [], None
+
+                    df_w, df_run = build_weekly_bars(df_d)
+                    weekly_zones = extract_weekly_demand_zones(df_w, df_run, cmp_, **w_kw)
+                    if not weekly_zones:
+                        return sym, api_hit, True, [], None
+
+                    # Lossless pre-filter: skip 25m fetch if recent Daily lows never reached any Weekly DZ ceiling
+                    if not can_ltf_window_reach_weekly_zones(df_d, weekly_zones, ltf_from_dt, wconf_max_above):
+                        return sym, api_hit, True, [], None
+
+                    df_25, called_25 = fetch_dhan_intraday_incremental(sid, dhan_access_token, ltf_from_dt, now_dt, interval="25")
+                    api_hit = api_hit or bool(called_25)
+                    hits = detect_ltf_in_weekly_zones(df_25, weekly_zones, sym, cmp_, **ltf_kw)
+                    return sym, api_hit, False, hits, None
+                except Exception as e:
+                    return sym, False, False, [], f"{sym}: {e}"
+
+            progress = st.progress(0.0)
+            status = st.empty()
+            w_state = {"api": 0, "skipped_25m": 0, "hits": [], "errs": []}
+            t0 = time.time()
+            LIMITER.retries = LIMITER.failures = LIMITER.auth_errors = 0
+
+            def wconf_progress(n, res):
+                sym, called, skipped_i25, hits, err = res
+                w_state["api"] += 1 if called else 0
+                w_state["skipped_25m"] += 1 if skipped_i25 else 0
+                w_state["hits"].extend(hits)
+                if err:
+                    w_state["errs"].append(err)
+                if n % 5 == 0 or n == total:
+                    progress.progress(min(1.0, n / total))
+                    status.text(
+                        f"Weekly+LTF scan: {n}/{total} done • {len(w_state['hits'])} matches • "
+                        f"{w_state['skipped_25m']} 25m skipped • {w_state['api']} API downloads • {time.time() - t0:.0f}s"
+                    )
+
+            run_pool(eligible, wconf_work, wconf_progress)
+            msg = (f"Weekly + 75m/125m scan complete in {time.time() - t0:.0f}s: {len(w_state['hits'])} confluence zones "
+                   f"({w_state['api']} API downloads, {w_state['skipped_25m']} stocks skipped 25m via Weekly pre-filter).")
+            if LIMITER.auth_errors:
+                st.error(f"DhanHQ returned {LIMITER.auth_errors} authentication error(s) (HTTP 401/403). Your Access Token may be expired or invalid—please generate a fresh token and retry.")
+            if LIMITER.retries or LIMITER.failures:
+                msg += f" Rate-limit retries: {LIMITER.retries}, failed requests: {LIMITER.failures}."
+            status.success(msg)
+            if w_state["errs"]:
+                st.warning(f"{len(w_state['errs'])} stocks errored, e.g. {w_state['errs'][0]}")
+            st.session_state.weekly_conf_results = pd.DataFrame(w_state["hits"])
+
+    if not st.session_state.weekly_conf_results.empty:
+        df_wconf_all = st.session_state.weekly_conf_results.sort_values(by="Required fall %", ascending=True).reset_index(drop=True)
+        n_w_inside = int((df_wconf_all["_align_cat"] == "Inside Weekly DZ").sum())
+        n_w_above = int((df_wconf_all["_align_cat"] == "Above Weekly Prox").sum())
+        n_75 = int((df_wconf_all["LTF"] == "75m").sum())
+        n_125 = int((df_wconf_all["LTF"] == "125m").sum())
+
+        wk1, wk2, wk3, wk4 = st.columns(4)
+        wk1.markdown(f'<div class="metric-box"><div class="metric-val">{len(df_wconf_all)}</div><div class="metric-lbl">Total Setups ({n_75} 75m / {n_125} 125m)</div></div>', unsafe_allow_html=True)
+        wk2.markdown(f'<div class="metric-box"><div class="metric-val win-text">{n_w_inside}</div><div class="metric-lbl">Inside Weekly DZ</div></div>', unsafe_allow_html=True)
+        wk3.markdown(f'<div class="metric-box"><div class="metric-val">{n_w_above}</div><div class="metric-lbl">0–{wconf_max_above:g}% Above W-Prox</div></div>', unsafe_allow_html=True)
+        wk4.markdown(f'<div class="metric-box"><div class="metric-val">{df_wconf_all.iloc[0]["Gfinance ticket"]} ({df_wconf_all.iloc[0]["Required fall %"]:.2f}%)</div><div class="metric-lbl">Closest to LTF Entry</div></div>', unsafe_allow_html=True)
+
+        wf1, wf2 = st.columns([1.4, 1.0])
+        with wf1:
+            w_align_filter = st.radio(
+                "Filter Alignment",
+                ["All Confluence Setups", "Inside Weekly DZ only", f"0–{wconf_max_above:g}% Above Weekly Prox only"],
+                horizontal=True, key="wconf_align_filter"
+            )
+        with wf2:
+            w_ltf_filter = st.radio(
+                "Filter LTF",
+                ["All", "75m only", "125m only"],
+                horizontal=True, key="wconf_ltf_filter"
+            )
+
+        df_wconf = df_wconf_all.copy()
+        if w_align_filter == "Inside Weekly DZ only":
+            df_wconf = df_wconf[df_wconf["_align_cat"] == "Inside Weekly DZ"]
+        elif w_align_filter.startswith("0–"):
+            df_wconf = df_wconf[df_wconf["_align_cat"] == "Above Weekly Prox"]
+        if w_ltf_filter == "75m only":
+            df_wconf = df_wconf[df_wconf["LTF"] == "75m"]
+        elif w_ltf_filter == "125m only":
+            df_wconf = df_wconf[df_wconf["LTF"] == "125m"]
+        df_wconf = df_wconf.reset_index(drop=True)
+
+        wconf_cols = [
+            "Gfinance ticket", "LTF", "CMP", "Alignment", "Offset vs W-Prox %",
+            "LTF Base Date", "LTF Proximal", "LTF Distal", "LTF Legout / Move",
+            "Weekly Base Date", "Weekly Proximal", "Weekly Distal", "Weekly Status",
+            "Required fall %"
+        ]
+        wconf_colcfg = {
+            "CMP": st.column_config.NumberColumn("CMP (₹)", format="%.2f"),
+            "Offset vs W-Prox %": st.column_config.NumberColumn("Offset vs W-Prox (%)", format="%.2f"),
+            "LTF Proximal": st.column_config.NumberColumn("LTF Prox (₹)", format="%.2f"),
+            "LTF Distal": st.column_config.NumberColumn("LTF Dist (₹)", format="%.2f"),
+            "Weekly Proximal": st.column_config.NumberColumn("Weekly Prox (₹)", format="%.2f"),
+            "Weekly Distal": st.column_config.NumberColumn("Weekly Dist (₹)", format="%.2f"),
+            "Required fall %": st.column_config.NumberColumn("Required fall (%)", format="%.2f"),
+        }
+
+        st.markdown("### 📋 Weekly + 75m/125m Confluence Watchlist")
+        if not df_wconf.empty:
+            st.dataframe(df_wconf[wconf_cols], column_config=wconf_colcfg, use_container_width=True, height=460, hide_index=True)
+
+            def _wconf_tsv(df_s):
+                lines = ["\t".join(wconf_cols)]
+                for r_i, r in df_s.iterrows():
+                    rn = r_i + 2
+                    lines.append(
+                        f"{r['Gfinance ticket']}\t{r['LTF']}\t=GOOGLEFINANCE(A{rn}, \"price\")\t"
+                        f"{r['Alignment']}\t{r['Offset vs W-Prox %']}\t{r['LTF Base Date']}\t"
+                        f"{r['LTF Proximal']}\t{r['LTF Distal']}\t{r['LTF Legout / Move']}\t"
+                        f"{r['Weekly Base Date']}\t{r['Weekly Proximal']}\t{r['Weekly Distal']}\t"
+                        f"{r['Weekly Status']}\t=(C{rn}-G{rn})/C{rn}"
+                    )
+                return "\n".join(lines)
+
+            wdl1, wdl2 = st.columns(2)
+            with wdl1:
+                st.download_button(
+                    "📥 Download Weekly+LTF Confluence CSV",
+                    data=df_wconf[wconf_cols].to_csv(index=False).encode("utf-8"),
+                    file_name=f"Dhan_Weekly_LTF_DZ_{selected_universe.split()[0]}_{datetime.now().strftime('%Y-%m-%d')}.csv",
+                    mime="text/csv", use_container_width=True
+                )
+            with wdl2:
+                st.download_button(
+                    "📋 Download Google Sheets TSV (Weekly+LTF)",
+                    data=_wconf_tsv(df_wconf),
+                    file_name="Dhan_Weekly_LTF_GoogleSheets.tsv",
+                    mime="text/tab-separated-values", use_container_width=True
+                )
+        else:
+            st.info("No setups match the selected filters.")
+    else:
+        st.info("Select your Stock Universe in the sidebar and click **'🌊 Scan Weekly + 75m/125m Confluence'**.")
+
+# =============================================================
+# TAB 5: STRATEGY BACKTESTER
 # =============================================================
 with tab_bt:
     st.subheader("🧪 Chronological Strategy Backtester (Daily & 125-Min)")
