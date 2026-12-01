@@ -584,8 +584,8 @@ def _api_fetch_intraday_chunks(security_id, access_token, from_dt, to_dt, interv
         payload = {
             "securityId": str(security_id), "exchangeSegment": "NSE_EQ", "instrument": "EQUITY",
             "interval": str(interval), "oi": False,
-            "fromDate": curr_start.strftime("%Y-%m-%d 09:15:00"),
-            "toDate": curr_end.strftime("%Y-%m-%d 15:30:00")
+            "fromDate": curr_start.strftime("%Y-%m-%d 09:00:00"),
+            "toDate": curr_end.strftime("%Y-%m-%d 15:35:00")
         }
         j = _post_json("https://api.dhan.co/v2/charts/intraday", headers, payload)
         if j is None:
@@ -683,10 +683,51 @@ def fetch_dhan_intraday_incremental(security_id, access_token, req_from_dt, req_
         lambda a, b: _api_fetch_intraday_chunks(security_id, access_token, a, b, interval=interval), force_refresh)
 
 
-def fetch_dhan_125m_incremental(security_id, access_token, req_from_dt, req_to_dt, force_refresh=False):
+def filter_special_sessions(df, exclude_special=True, min_start_cutoff_hm=(10, 0)):
+    """Drops weekend sessions (e.g., Sunday Diwali Muhurat) and abnormally late-starting special sessions."""
+    if df is None or df.empty or not exclude_special:
+        return df
+    # 1. Drop Saturday/Sunday sessions (catches weekend Muhurat trading automatically)
+    mask = df.index.weekday < 5
+    df = df[mask]
+    if df.empty:
+        return df
+    # 2. Drop historical days whose first candle starts after 10:00 AM IST (e.g., weekday evening Muhurat)
+    cut_mins = min_start_cutoff_hm[0] * 60 + min_start_cutoff_hm[1]
+    dates = df.index.normalize()
+    first_hm = df.index.to_series().groupby(dates).transform(lambda s: s.iloc[0].hour * 60 + s.iloc[0].minute)
+    today_date = get_ist_now().date()
+    keep_day = (first_hm <= cut_mins) | (df.index.date == today_date)
+    return df[keep_day]
+
+
+def calc_dhan_intraday_charges(qty, entry_price, exit_price, is_short=False, slippage_pct=0.0):
+    """Dhan NSE Intraday Equity charges: Brokerage (min ₹20 or 0.03%/leg) + STT (0.025% sell)
+    + NSE txn (0.00297%) + SEBI (0.0001%) + Stamp (0.003% buy) + 18% GST + optional slippage."""
+    if qty <= 0 or entry_price <= 0 or exit_price <= 0:
+        return 0.0
+    entry_val = qty * entry_price
+    exit_val = qty * exit_price
+    buy_val, sell_val = (exit_val, entry_val) if is_short else (entry_val, exit_val)
+    turnover = buy_val + sell_val
+    brokerage = min(20.0, 0.0003 * buy_val) + min(20.0, 0.0003 * sell_val)
+    stt = 0.00025 * sell_val
+    exch = 0.0000297 * turnover
+    sebi = 0.000001 * turnover
+    stamp = 0.00003 * buy_val
+    gst = 0.18 * (brokerage + exch + sebi)
+    slippage = (max(0.0, float(slippage_pct)) / 100.0) * turnover
+    return round(brokerage + stt + exch + sebi + stamp + gst + slippage, 2)
+
+
+def fetch_dhan_125m_incremental(security_id, access_token, req_from_dt, req_to_dt,
+                                force_refresh=False, exclude_special_sessions=True):
     df_25, api_called = fetch_dhan_intraday_incremental(
         security_id, access_token, req_from_dt, req_to_dt, interval="25", force_refresh=force_refresh
     )
+    if df_25 is None or df_25.empty:
+        return None, api_called
+    df_25 = filter_special_sessions(df_25, exclude_special=exclude_special_sessions)
     if df_25 is None or df_25.empty:
         return None, api_called
     return build_125m_bars(df_25), api_called
@@ -939,6 +980,17 @@ def _scan_exit(lows, highs, sl, tp, s, e, skip_first_tp=False):
     return ("SL" if hit_sl[k] else "TP"), s + k
 
 
+def _parse_hhmm(hhmm_str, default_hm):
+    if not hhmm_str or hhmm_str == "No Cutoff":
+        return None
+    try:
+        tok = str(hhmm_str).split()[0]
+        h, m = tok.split(":")
+        return int(h) * 60 + int(m)
+    except Exception:
+        return default_hm
+
+
 def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
                                   entry_start_dt, entry_end_dt,
                                   risk_per_trade, exit_strategy_choice,
@@ -946,21 +998,36 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
                                   bo_pct, min_move_pct, gap_up_pct,
                                   buffer_pct, allow_pause, zone_width_thr_pct=2.0,
                                   entry_before_1230=False, include_shorts=False, use_1m_drilldown=True,
-                                  no_overlapping_trades=True):
+                                  no_overlapping_trades=True,
+                                  eod_square_off_str="15:15",
+                                  latest_eod_entry_str="14:45",
+                                  exclude_special_sessions=True,
+                                  deduct_charges=True,
+                                  slippage_pct=0.0):
     dynamic_rr = exit_strategy_choice.startswith("Zone-width RR")
     is_eod_exit = (exit_strategy_choice == "1:2 or Exit at End of Day"
                    or (dynamic_rr and exit_strategy_choice.endswith("End of Day")))
     rr_ratio = 1 if exit_strategy_choice == "1:1 Target" else 2
+    sq_off_hm = _parse_hhmm(eod_square_off_str, 15 * 60 + 15) if is_eod_exit else None
+    latest_entry_hm = _parse_hhmm(latest_eod_entry_str, 14 * 60 + 45) if is_eod_exit else None
+    if is_eod_exit and sq_off_hm is not None:
+        # Always require at least 5 minutes before MIS square-off
+        hard_cap = sq_off_hm - 5
+        latest_entry_hm = hard_cap if latest_entry_hm is None else min(latest_entry_hm, hard_cap)
     any_api_call = False
 
     now_dt = get_ist_now()
     if timeframe == "Daily (1D)":
         hist_start = entry_start_dt - timedelta(days=365 * 2)
         df_tf, called_tf = fetch_dhan_daily_incremental(sid, access_token, hist_start, now_dt)
+        if exclude_special_sessions and df_tf is not None and not df_tf.empty:
+            df_tf = df_tf[df_tf.index.weekday < 5]
         is_intra = False
     else:
         hist_start = entry_start_dt - timedelta(days=90)
-        df_tf, called_tf = fetch_dhan_125m_incremental(sid, access_token, hist_start, now_dt)
+        df_tf, called_tf = fetch_dhan_125m_incremental(
+            sid, access_token, hist_start, now_dt, exclude_special_sessions=exclude_special_sessions
+        )
         is_intra = True
 
     any_api_call = any_api_call or bool(called_tf)
@@ -979,10 +1046,11 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
     # a short's "High >= trigger" becomes "-High <= -trigger", its stop/target mirror the same way, and
     # (exit - entry) in mirrored prices is exactly the short's profit.
     n = len(df_tf)
+    tf_o = df_tf['Open'].to_numpy(dtype=float)
     tf_h = df_tf['High'].to_numpy(dtype=float)
     tf_l = df_tf['Low'].to_numpy(dtype=float)
     tf_c = df_tf['Close'].to_numpy(dtype=float)
-    tfa = {1.0: (tf_l, tf_h, tf_c), -1.0: (-tf_h, -tf_l, -tf_c)}   # (low, high, close) in mirrored space
+    tfa = {1.0: (tf_o, tf_l, tf_h, tf_c), -1.0: (-tf_o, -tf_h, -tf_l, -tf_c)}   # (open, low, high, close)
     tf_idx = df_tf.index
     tf_day = tf_idx.normalize().asi8
     fmt_tf = "%Y-%m-%d %H:%M" if is_intra else "%Y-%m-%d"
@@ -990,7 +1058,7 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
     m5_loaded = False
     has5 = False
     m5a = None
-    idx5 = day5 = None
+    idx5 = day5 = hm5 = None
     # Sort patterns chronologically by first_legout_idx so earlier zones claim the symbol first
     all_patterns.sort(key=lambda x: (x["first_legout_idx"], x["last_legout_idx"]))
     trades_found = []
@@ -1004,23 +1072,25 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
 
         is_short = p["side"] == "short"
         sign = -1.0 if is_short else 1.0
-        tf_lo, tf_hi, tf_cl = tfa[sign]
+        tf_op, tf_lo, tf_hi, tf_cl = tfa[sign]
 
-        proximal_r, distal_r = p["proximal"], p["distal"]
+        # Round price levels to 2 decimals upfront so displayed prices and P&L math always agree exactly
+        proximal_r = round(float(p["proximal"]), 2)
+        distal_r = round(float(p["distal"]), 2)
         if is_short:
-            sl_r = distal_r * 1.01        # SL is 1% above Distal line
-            risk_per_share = sl_r - proximal_r
+            sl_r = round(distal_r * 1.01, 2)        # SL is 1% above Distal line
+            risk_per_share = round(sl_r - proximal_r, 4)
             tripwire_r = proximal_r * (1.0 - buffer_pct)
         else:
-            sl_r = distal_r * 0.99        # SL is 1% below Distal line
-            risk_per_share = proximal_r - sl_r
+            sl_r = round(distal_r * 0.99, 2)        # SL is 1% below Distal line
+            risk_per_share = round(proximal_r - sl_r, 4)
             tripwire_r = proximal_r * (1.0 + buffer_pct)
         if risk_per_share <= 0:
             continue
         width_pct = abs(distal_r - proximal_r) / proximal_r * 100.0
         if dynamic_rr:
             rr_ratio = 3 if width_pct < zone_width_thr_pct else 2
-        target_r = proximal_r + sign * rr_ratio * risk_per_share
+        target_r = round(proximal_r + sign * rr_ratio * risk_per_share, 2)
 
         # mirrored-space values (identical to the real ones for longs)
         proximal, distal = sign * proximal_r, sign * distal_r
@@ -1051,16 +1121,22 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
             any_api_call = any_api_call or bool(called_5m)
             m5_loaded = True
             if df5 is not None and not df5.empty:
+                df5 = filter_special_sessions(df5, exclude_special=exclude_special_sessions)
+            if df5 is not None and not df5.empty:
                 has5 = True
+                o5r = df5['Open'].to_numpy(dtype=float)
                 l5r = df5['Low'].to_numpy(dtype=float)
                 h5r = df5['High'].to_numpy(dtype=float)
                 c5r = df5['Close'].to_numpy(dtype=float)
-                m5a = {1.0: (l5r, h5r, c5r), -1.0: (-h5r, -l5r, -c5r)}
+                m5a = {1.0: (o5r, l5r, h5r, c5r), -1.0: (-o5r, -h5r, -l5r, -c5r)}
                 idx5 = df5.index
                 day5 = idx5.normalize().asi8
+                hm5 = np.asarray(idx5.hour * 60 + idx5.minute)
 
-        # Optional: 125m trades only if the actual entry (first touch) happens before 12:30 PM IST
+        # Effective entry time cutoff (combines 12:30 PM option + EOD latest entry cutoff)
         cutoff = (12 * 60 + 30) if (entry_before_1230 and is_intra) else None
+        if latest_entry_hm is not None:
+            cutoff = latest_entry_hm if cutoff is None else min(cutoff, latest_entry_hm)
 
         exact_entry_ts = trigger_bar_ts
         outcome = "Open (Active)"
@@ -1069,17 +1145,19 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
         fill_src = f"{'125m' if is_intra else 'Daily'} bars (no 5m data)"
 
         if has5:
-            l5, h5, c5 = m5a[sign]
+            o5, l5, h5, c5 = m5a[sign]
             earliest = trigger_bar_ts if is_intra else pd.Timestamp(trigger_date_only).tz_localize(IST)
             s5 = int(idx5.searchsorted(earliest, side="left"))
-            e = _first_true(l5 <= tripwire, s5)
+            # Restrict first touch search to the trigger day so an unverified missing-5m day doesn't jump to a future date
+            trig_day_end5 = int(idx5.searchsorted(
+                pd.Timestamp(trigger_date_only).tz_localize(IST) + pd.Timedelta(days=1), side="left"
+            ))
+            e_rel = _first_true(l5[s5:trig_day_end5] <= tripwire, 0) if s5 < trig_day_end5 else -1
+            e = (s5 + e_rel) if e_rel >= 0 else -1
             fill_src = "5m" if e >= 0 else "5m (no touch found)"
             if e < 0 and cutoff is not None and (trigger_bar_ts.hour * 60 + trigger_bar_ts.minute) >= cutoff:
                 continue
             if e < 0:
-                # The coarse bar says the zone was touched but 5m data shows no touch (usually a gap in the 5m data).
-                # The fill can't be verified, so do NOT mark it to the latest price (that once booked a fake
-                # +Rs 77k "open" profit). Record it with zero P&L so it is visible but harmless.
                 outcome = "Unverified (no 5m touch)"
                 exit_price = proximal
 
@@ -1100,22 +1178,40 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
                         h1 = -l1r if is_short else h1r
                         c1 = -c1r if is_short else c1r
                         idx1 = df1.index
+                        hm1 = np.asarray(idx1.hour * 60 + idx1.minute)
 
-                        # DhanHQ 1m candles are timestamped by candle close (09:16..15:30), whereas 5m bars
-                        # use candle open (09:15..15:25). Thus 5m bar T corresponds to 1m bars T+1m .. T+5m.
-                        is_close_ts_1m = (idx1[0].hour == 9 and idx1[0].minute == 16)
+                        # Detect genuine close-stamped 1m bars (09:16..15:30 or 09:16..15:15 on CAS stocks).
+                        # Open-stamped 1m bars end at 15:29 (or 15:14 on CAS), even if 09:15 had no tick.
+                        is_close_ts_1m = (
+                            (idx1[0].hour == 9 and idx1[0].minute == 16)
+                            and (idx1[-1].hour == 15 and idx1[-1].minute in (15, 30))
+                        )
                         search_start_1m = (m5_touch_ts + pd.Timedelta(minutes=1)) if is_close_ts_1m else m5_touch_ts
+                        # Bound 1m entry search strictly to the matching 5m candle window so a missing 09:15
+                        # minute cannot falsely match a touch hours later.
+                        search_end_1m = m5_touch_ts + pd.Timedelta(minutes=5 if is_close_ts_1m else 4)
                         s1 = int(idx1.searchsorted(search_start_1m, side="left"))
-                        e1 = _first_true(l1 <= tripwire, s1)
+                        end_win_1m = int(idx1.searchsorted(search_end_1m, side="right"))
+                        e1_rel = _first_true(l1[s1:end_win_1m] <= tripwire, 0) if s1 < end_win_1m else -1
+                        e1 = (s1 + e1_rel) if e1_rel >= 0 else -1
+
                         if e1 >= 0:
                             resolved_on_1m = True
                             exact_entry_ts = idx1[e1]
-                            if cutoff is not None and (exact_entry_ts.hour * 60 + exact_entry_ts.minute) >= cutoff:
+                            entry_hm = exact_entry_ts.hour * 60 + exact_entry_ts.minute
+                            if cutoff is not None and entry_hm >= cutoff:
                                 continue
-                            # Skip unrealistic entries on the final 5m square-off bar (15:26-15:30 on close-stamped 1m, 15:25-15:29 otherwise)
-                            eod_min_cut = 26 if is_close_ts_1m else 25
-                            if is_eod_exit and exact_entry_ts.hour == 15 and exact_entry_ts.minute >= eod_min_cut:
-                                continue
+
+                            # Effective EOD exit bar index on 1m (respects both MIS square-off time & CAS 15:14 close)
+                            if is_eod_exit and sq_off_hm is not None:
+                                sq_end_1m = int(np.searchsorted(hm1, sq_off_hm, side="right"))
+                                if sq_end_1m <= e1:
+                                    continue
+                                # Also guard CAS stocks whose last bar is 15:14 against entries with <5 mins left
+                                if (int(hm1[sq_end_1m - 1]) - entry_hm) < 5:
+                                    continue
+                            else:
+                                sq_end_1m = len(l1)
 
                             fill_src = "1m"
                             if o1[e1] <= sl_price:
@@ -1127,7 +1223,7 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
                                 exit_ts_str = exact_entry_ts.strftime("%Y-%m-%d %H:%M")
                                 exit_price = sl_price
                             elif is_eod_exit:
-                                kind, k = _scan_exit(l1, h1, sl_price, target_price, e1 + 1, len(l1))
+                                kind, k = _scan_exit(l1, h1, sl_price, target_price, e1 + 1, sq_end_1m)
                                 if kind == "SL":
                                     outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
                                     exit_ts_str = idx1[k].strftime("%Y-%m-%d %H:%M")
@@ -1135,7 +1231,7 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
                                     outcome, exit_price = f"Successful (1:{rr_ratio} Target)", target_price
                                     exit_ts_str = idx1[k].strftime("%Y-%m-%d %H:%M")
                                 else:
-                                    last_i = len(l1) - 1
+                                    last_i = sq_end_1m - 1
                                     exit_price = float(c1[last_i])
                                     exit_ts_str = idx1[last_i].strftime("%Y-%m-%d %H:%M")
                                     if exit_price > proximal:
@@ -1165,17 +1261,35 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
 
                 if not resolved_on_1m:
                     exact_entry_ts = m5_touch_ts
-                    if cutoff is not None and (exact_entry_ts.hour * 60 + exact_entry_ts.minute) >= cutoff:
+                    entry_hm = exact_entry_ts.hour * 60 + exact_entry_ts.minute
+                    if cutoff is not None and entry_hm >= cutoff:
                         continue
-                    if is_eod_exit and exact_entry_ts.hour == 15 and exact_entry_ts.minute >= 25:
-                        continue
-                    if l5[e] <= sl_price:
+
+                    day_end = int(np.searchsorted(day5, day5[e], side="right"))
+                    if is_eod_exit and sq_off_hm is not None:
+                        # 5m bars are open-stamped: a bar at T closes at T+5m, so cap at bars closing <= sq_off_hm
+                        max_bar_hm = sq_off_hm - 5 if sq_off_hm < (15 * 60 + 29) else (15 * 60 + 25)
+                        day_hm_slice = hm5[e:day_end]
+                        sq_len5 = int(np.searchsorted(day_hm_slice, max_bar_hm, side="right"))
+                        sq_end_5 = e + sq_len5
+                        if sq_end_5 <= e:
+                            continue
+                        if (int(hm5[sq_end_5 - 1]) + 5 - entry_hm) < 5:
+                            continue
+                    else:
+                        sq_end_5 = day_end
+
+                    # Gap-through check on 5m fallback (mirrors 1m check so 09:15 gaps past SL are never booked as fills)
+                    if o5[e] <= sl_price:
+                        outcome = "Skipped (Gapped Past SL)"
+                        exit_ts_str = exact_entry_ts.strftime("%Y-%m-%d %H:%M")
+                        exit_price = proximal
+                    elif l5[e] <= sl_price:
                         outcome = "Unsuccessful (SL Hit)"
                         exit_ts_str = exact_entry_ts.strftime("%Y-%m-%d %H:%M")
                         exit_price = sl_price
                     elif is_eod_exit:
-                        day_end = int(np.searchsorted(day5, day5[e], side="right"))
-                        kind, k = _scan_exit(l5, h5, sl_price, target_price, e + 1, day_end)
+                        kind, k = _scan_exit(l5, h5, sl_price, target_price, e + 1, sq_end_5)
                         if kind == "SL":
                             outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
                             exit_ts_str = idx5[k].strftime("%Y-%m-%d %H:%M")
@@ -1183,7 +1297,7 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
                             outcome, exit_price = f"Successful (1:{rr_ratio} Target)", target_price
                             exit_ts_str = idx5[k].strftime("%Y-%m-%d %H:%M")
                         else:
-                            last_i = day_end - 1
+                            last_i = sq_end_5 - 1
                             exit_price = float(c5[last_i])
                             exit_ts_str = idx5[last_i].strftime("%Y-%m-%d %H:%M")
                             if exit_price > proximal:
@@ -1204,19 +1318,29 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
             # no 5-min data at all: fall back to the scan timeframe's own bars
             if cutoff is not None and (trigger_bar_ts.hour * 60 + trigger_bar_ts.minute) >= cutoff:
                 continue
-            end_i = int(np.searchsorted(tf_day, tf_day[t], side="right")) if is_eod_exit else n
-            kind, k = _scan_exit(tf_lo, tf_hi, sl_price, target_price, t, end_i, skip_first_tp=True)
-            if kind == "SL":
-                outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
-                exit_ts_str = tf_idx[k].strftime(fmt_tf)
-            elif kind == "TP":
-                outcome = f"Successful (1:{rr_ratio} Target)"
-                exit_price = target_price
-                exit_ts_str = tf_idx[k].strftime(fmt_tf)
-            elif is_eod_exit and end_i > t:
-                exit_price = float(tf_cl[end_i - 1])
-                exit_ts_str = tf_idx[end_i - 1].strftime(fmt_tf)
-                outcome = "Successful (EOD Close Profit)" if exit_price > proximal else "Unsuccessful (EOD Close Loss)"
+            if tf_op[t] <= sl_price:
+                outcome = "Skipped (Gapped Past SL)"
+                exit_ts_str = trigger_bar_ts.strftime(fmt_tf)
+                exit_price = proximal
+            else:
+                end_i = int(np.searchsorted(tf_day, tf_day[t], side="right")) if is_eod_exit else n
+                kind, k = _scan_exit(tf_lo, tf_hi, sl_price, target_price, t, end_i, skip_first_tp=True)
+                if kind == "SL":
+                    outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
+                    exit_ts_str = tf_idx[k].strftime(fmt_tf)
+                elif kind == "TP":
+                    outcome = f"Successful (1:{rr_ratio} Target)"
+                    exit_price = target_price
+                    exit_ts_str = tf_idx[k].strftime(fmt_tf)
+                elif is_eod_exit and end_i > t:
+                    exit_price = float(tf_cl[end_i - 1])
+                    exit_ts_str = tf_idx[end_i - 1].strftime(fmt_tf)
+                    if exit_price > proximal:
+                        outcome = "Successful (EOD Close Profit)"
+                    elif exit_price < proximal:
+                        outcome = "Unsuccessful (EOD Close Loss)"
+                    else:
+                        outcome = "Breakeven (EOD Close)"
 
         # Resolve exit timestamp for overlap checking
         end_of_data_ts = idx5[-1] if has5 else tf_idx[-1]
@@ -1234,10 +1358,20 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
                 continue
 
         qty = max(1, int(risk_per_trade / risk_per_share))
-        pnl = qty * (exit_price - proximal)           # mirrored space: correct for both longs and shorts
+        exit_price_r = round(sign * exit_price, 2)
+        gross_pnl = round(qty * sign * (exit_price_r - proximal_r), 2)
 
-        if outcome not in ("Unverified (no 5m touch)", "Skipped (Gapped Past SL)"):
+        non_executed = outcome in ("Unverified (no 5m touch)", "Skipped (Gapped Past SL)")
+        if non_executed:
+            gross_pnl = 0.0
+            charges = 0.0
+        else:
             occupied_intervals.append((exact_entry_ts, trade_exit_ts))
+            charges = (
+                calc_dhan_intraday_charges(qty, proximal_r, exit_price_r, is_short=is_short, slippage_pct=slippage_pct)
+                if deduct_charges else 0.0
+            )
+        net_pnl = round(gross_pnl - charges, 2)
 
         trades_found.append({
             "Symbol": f"NSE:{symbol}",
@@ -1246,17 +1380,19 @@ def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
             "Exit Strategy": exit_strategy_choice,
             "Base Date": p["base_date"],
             "Entry Timestamp": exact_entry_ts.strftime("%Y-%m-%d %H:%M"),
-            "Entry (Proximal)": round(proximal_r, 2),
-            "Distal": round(distal_r, 2),
-            "Stop Loss": round(sl_r, 2),
+            "Entry (Proximal)": proximal_r,
+            "Distal": distal_r,
+            "Stop Loss": sl_r,
             "Zone Width %": round(width_pct, 2),
             "RR": f"1:{rr_ratio}",
-            "Target": round(target_r, 2),
+            "Target": target_r,
             "Qty": qty,
             "Status": outcome,
             "Exit Timestamp": exit_ts_str,
-            "Exit Price": round(sign * exit_price, 2),
-            "Net P&L (₹)": round(pnl, 2),
+            "Exit Price": exit_price_r,
+            "Gross P&L (₹)": gross_pnl,
+            "Charges (₹)": charges,
+            "Net P&L (₹)": net_pnl,
             "Fill Source": fill_src
         })
 
@@ -1607,10 +1743,26 @@ with tab_bt:
             index=2,
             help="Zone-width RR: zones narrower than the threshold use a 1:3 target, wider zones use 1:2. "
                  "Zone width = (Proximal - Distal) / Proximal.")
+        eod_square_off = st.selectbox(
+            "MIS Square-Off Time (EOD strategies)",
+            ["15:10", "15:15", "15:20", "15:29 (Market Close)"],
+            index=1,
+            help="Realistic broker MIS auto-square-off cutoff (Dhan squares off MIS around 15:15-15:20 IST; CAS stocks close at 15:14).")
+        latest_eod_entry = st.selectbox(
+            "Latest Allowed Entry (EOD strategies)",
+            ["12:30", "14:00", "14:30", "14:45", "15:00", "No Cutoff"],
+            index=3,
+            help="Skips late intraday entries close to MIS square-off. Always capped at least 5 mins before Square-Off Time.")
+        deduct_charges = st.checkbox(
+            "Deduct Dhan Intraday Charges (Brokerage + STT + GST)", value=True,
+            help="Deducts Dhan intraday equity brokerage (min ₹20 or 0.03%/leg), STT (0.025% sell), NSE txn, SEBI, stamp duty, and 18% GST.")
+        slippage_pct = st.number_input(
+            "Slippage % per leg (optional)", min_value=0.0, max_value=1.0, value=0.0, step=0.02,
+            help="Applied to both entry and exit value when Deduct Charges is checked (e.g., 0.05 = 0.05% per side).")
     with bt_col3:
         zone_thr = st.number_input("Zone width threshold % (Zone-width RR)", min_value=0.1, value=2.0, step=0.25)
         entry_before_1230 = st.checkbox("125m: entries before 12:30 PM only", value=False,
-                                        help="Only for the 125-Min timeframe. Skips zones whose first touch (5-min fill) happens at or after 12:30 PM IST.")
+                                        help="Only for the 125-Min timeframe. Skips zones whose first touch happens at or after 12:30 PM IST.")
         include_shorts = st.checkbox("Also backtest SHORTS (supply zones)", value=False,
                                      help="Adds supply zones: big-body leg-in, small base, then bearish / gap-down leg-out(s). "
                                           "Short entry = price rising back to the zone's proximal line (lower edge of the base body); "
@@ -1620,6 +1772,8 @@ with tab_bt:
                                             "to sequence exact entry, SL, target, and gap-through fills (falls back to 5m if unavailable).")
         no_overlapping_trades = st.checkbox("Prevent overlapping trades on same stock", value=True,
                                             help="Skips new zone entries on a stock while another trade on that same stock is still open.")
+        exclude_special_sessions = st.checkbox("Exclude weekend / Muhurat sessions", value=True,
+                                               help="Excludes Saturday/Sunday Muhurat trading and late-starting special sessions from both base formation and entries.")
 
     d_col1, d_col2, d_col3 = st.columns([1.2, 1.2, 1.6])
     today_dt = get_ist_now().date()
@@ -1677,7 +1831,10 @@ with tab_bt:
                         gap_up_pct=gap_up_min_pct / 100.0, buffer_pct=test_buffer_pct / 100.0,
                         allow_pause=allow_pause_candle, zone_width_thr_pct=zone_thr,
                         entry_before_1230=entry_before_1230, include_shorts=include_shorts,
-                        use_1m_drilldown=use_1m_drilldown, no_overlapping_trades=no_overlapping_trades)
+                        use_1m_drilldown=use_1m_drilldown, no_overlapping_trades=no_overlapping_trades,
+                        eod_square_off_str=eod_square_off, latest_eod_entry_str=latest_eod_entry,
+                        exclude_special_sessions=exclude_special_sessions,
+                        deduct_charges=deduct_charges, slippage_pct=slippage_pct)
                     return sym, called, trades, None
                 except Exception as e:
                     return sym, False, [], f"{sym}: {e}"
@@ -1714,27 +1871,40 @@ with tab_bt:
         df_bt = st.session_state.bt_results
 
         total_trades = len(df_bt)
-        successful_trades = int(df_bt["Status"].str.contains("Successful").sum())
-        unsuccessful_trades = int(df_bt["Status"].str.contains("Unsuccessful").sum())
-        open_trades = total_trades - successful_trades - unsuccessful_trades
-        total_pnl = df_bt["Net P&L (₹)"].sum()
+        successful_trades = int(df_bt["Status"].str.startswith("Successful").sum())
+        unsuccessful_trades = int(df_bt["Status"].str.startswith("Unsuccessful").sum())
+        open_trades = int(df_bt["Status"].str.startswith("Open").sum())
+        other_trades = total_trades - successful_trades - unsuccessful_trades - open_trades
+        gross_pnl_total = float(df_bt["Gross P&L (₹)"].sum()) if "Gross P&L (₹)" in df_bt.columns else float(df_bt["Net P&L (₹)"].sum())
+        total_charges = float(df_bt["Charges (₹)"].sum()) if "Charges (₹)" in df_bt.columns else 0.0
+        total_pnl = float(df_bt["Net P&L (₹)"].sum())
         pnl_class = "win-text" if total_pnl >= 0 else "loss-text"
 
-        s1, s2, s3, s4, s5 = st.columns(5)
+        s1, s2, s3, s4, s5, s6 = st.columns(6)
         s1.markdown(f'<div class="metric-box"><div class="metric-val">{total_trades}</div><div class="metric-lbl">Total Trades</div></div>', unsafe_allow_html=True)
         s2.markdown(f'<div class="metric-box"><div class="metric-val win-text">{successful_trades}</div><div class="metric-lbl">Successful</div></div>', unsafe_allow_html=True)
         s3.markdown(f'<div class="metric-box"><div class="metric-val loss-text">{unsuccessful_trades}</div><div class="metric-lbl">Unsuccessful</div></div>', unsafe_allow_html=True)
         s4.markdown(f'<div class="metric-box"><div class="metric-val">{open_trades}</div><div class="metric-lbl">Still Open</div></div>', unsafe_allow_html=True)
-        s5.markdown(f'<div class="metric-box"><div class="metric-val {pnl_class}">₹{total_pnl:,.2f}</div><div class="metric-lbl">Total Profit / Loss</div></div>', unsafe_allow_html=True)
+        s5.markdown(f'<div class="metric-box"><div class="metric-val">₹{total_charges:,.2f}</div><div class="metric-lbl">Est. Charges</div></div>', unsafe_allow_html=True)
+        s6.markdown(f'<div class="metric-box"><div class="metric-val {pnl_class}">₹{total_pnl:,.2f}</div><div class="metric-lbl">Net Profit / Loss</div></div>', unsafe_allow_html=True)
+
+        cap_parts = [f"Gross P&L: **₹{gross_pnl_total:,.2f}**"]
+        if other_trades > 0:
+            cap_parts.append(f"Skipped / Breakeven / Unverified: **{other_trades}** (not counted as Open)")
+        st.caption(" • ".join(cap_parts))
 
         if "Side" in df_bt.columns and df_bt["Side"].nunique() > 1:
             rows = []
             for sd, g in df_bt.groupby("Side"):
-                w = int(g["Status"].str.contains("Successful").sum())
-                lo = int(g["Status"].str.contains("Unsuccessful").sum())
+                w = int(g["Status"].str.startswith("Successful").sum())
+                lo = int(g["Status"].str.startswith("Unsuccessful").sum())
+                op = int(g["Status"].str.startswith("Open").sum())
+                sk = len(g) - w - lo - op
                 rows.append({"Side": sd, "Trades": len(g), "Successful": w, "Unsuccessful": lo,
-                             "Still Open": len(g) - w - lo,
+                             "Still Open": op, "Skipped/Other": sk,
                              "Win rate % (closed)": round(100.0 * w / (w + lo), 1) if (w + lo) else 0.0,
+                             "Gross P&L (₹)": round(float(g["Gross P&L (₹)"].sum()), 2) if "Gross P&L (₹)" in g.columns else round(float(g["Net P&L (₹)"].sum()), 2),
+                             "Charges (₹)": round(float(g["Charges (₹)"].sum()), 2) if "Charges (₹)" in g.columns else 0.0,
                              "Net P&L (₹)": round(float(g["Net P&L (₹)"].sum()), 2)})
             st.markdown("#### Long vs Short")
             st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
@@ -1762,6 +1932,8 @@ with tab_bt:
             "Target": st.column_config.NumberColumn("Target (₹)", format="%.2f"),
             "Zone Width %": st.column_config.NumberColumn("Zone Width (%)", format="%.2f"),
             "Exit Price": st.column_config.NumberColumn("Exit (₹)", format="%.2f"),
+            "Gross P&L (₹)": st.column_config.NumberColumn("Gross P&L (₹)", format="%.2f"),
+            "Charges (₹)": st.column_config.NumberColumn("Charges (₹)", format="%.2f"),
             "Net P&L (₹)": st.column_config.NumberColumn("Net P&L (₹)", format="%.2f"),
         }
         if len(df_bt) <= MAX_STYLED_ROWS:
