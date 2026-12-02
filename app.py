@@ -53,6 +53,170 @@ WORKERS = 6            # worker threads (the API rate limiter is what really pac
 MAX_STYLED_ROWS = 800  # pandas Styler is very slow on big tables; skip colouring above this
 
 # -------------------------------------------------------------
+# DHANHQ CREDENTIALS & API-KEY AUTHENTICATION
+# Recommended for GitHub / Streamlit Cloud: put these in Streamlit Secrets (never commit live keys to GitHub!).
+# For strictly local Windows PC runs, you can either save them from the sidebar or fill the defaults below.
+# -------------------------------------------------------------
+DEFAULT_DHAN_CLIENT_ID = ""
+DEFAULT_DHAN_ACCESS_TOKEN = ""
+DEFAULT_DHAN_API_KEY = ""
+DEFAULT_DHAN_API_SECRET = ""
+CREDS_FILE = ".dhan_credentials.json"  # kept outside CACHE_ROOT so "Clear cache" does not wipe saved credentials
+
+
+def _read_st_secret(*names):
+    """Safely reads a credential from st.secrets (supports top-level keys or a [dhan] section)."""
+    try:
+        secrets_obj = st.secrets
+        for nm in names:
+            if nm in secrets_obj and str(secrets_obj[nm]).strip():
+                return str(secrets_obj[nm]).strip()
+        if "dhan" in secrets_obj:
+            dhan_sec = secrets_obj["dhan"]
+            for nm in names:
+                if nm in dhan_sec and str(dhan_sec[nm]).strip():
+                    return str(dhan_sec[nm]).strip()
+    except Exception:
+        pass
+    return ""
+
+
+def load_saved_credentials():
+    """Loads Dhan credentials in priority order:
+    1) Local saved file (.dhan_credentials.json)  2) Streamlit Secrets  3) Env vars  4) Inline defaults."""
+    disk = {}
+    if os.path.exists(CREDS_FILE):
+        try:
+            with open(CREDS_FILE, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                disk = loaded
+        except Exception:
+            pass
+
+    def _pick(disk_key, secret_names, env_name, default_val):
+        if str(disk.get(disk_key, "")).strip():
+            return str(disk[disk_key]).strip(), "local file"
+        sec = _read_st_secret(*secret_names)
+        if sec:
+            return sec, "Streamlit Secrets"
+        env_v = os.environ.get(env_name, "").strip()
+        if env_v:
+            return env_v, "environment"
+        if str(default_val).strip():
+            return str(default_val).strip(), "code defaults"
+        return "", ""
+
+    cid, src_cid = _pick("client_id", ("DHAN_CLIENT_ID", "client_id"), "DHAN_CLIENT_ID", DEFAULT_DHAN_CLIENT_ID)
+    tok, src_tok = _pick("access_token", ("DHAN_ACCESS_TOKEN", "access_token"), "DHAN_ACCESS_TOKEN", DEFAULT_DHAN_ACCESS_TOKEN)
+    akey, src_ak = _pick("api_key", ("DHAN_API_KEY", "api_key", "app_id"), "DHAN_API_KEY", DEFAULT_DHAN_API_KEY)
+    asec, src_as = _pick("api_secret", ("DHAN_API_SECRET", "api_secret", "app_secret"), "DHAN_API_SECRET", DEFAULT_DHAN_API_SECRET)
+    expiry = str(disk.get("token_expiry", "")).strip()
+
+    sources = sorted({s for s in (src_cid, src_tok, src_ak, src_as) if s})
+    return {
+        "client_id": cid,
+        "access_token": tok,
+        "api_key": akey,
+        "api_secret": asec,
+        "token_expiry": expiry,
+        "source": ", ".join(sources) if sources else "none"
+    }
+
+
+def save_local_credentials(client_id="", access_token="", api_key="", api_secret="", token_expiry=""):
+    payload = {
+        "client_id": str(client_id).strip(),
+        "access_token": str(access_token).strip(),
+        "api_key": str(api_key).strip(),
+        "api_secret": str(api_secret).strip(),
+        "token_expiry": str(token_expiry).strip(),
+        "updated_at": get_ist_now().strftime("%Y-%m-%d %H:%M:%S IST")
+    }
+    tmp = f"{CREDS_FILE}.{threading.get_ident()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+    os.replace(tmp, CREDS_FILE)
+
+
+def clear_local_credentials():
+    try:
+        if os.path.exists(CREDS_FILE):
+            os.remove(CREDS_FILE)
+    except Exception:
+        pass
+
+
+def dhan_generate_consent_url(client_id, api_key, api_secret):
+    """Step 1 of DhanHQ v2 API Key OAuth: returns (login_url, consent_id, error_msg)."""
+    cid = str(client_id).strip()
+    ak = str(api_key).strip()
+    asec = str(api_secret).strip()
+    if not (cid and ak and asec):
+        return None, None, "Please enter Client ID, API Key, and API Secret."
+    url = f"https://auth.dhan.co/app/generate-consent?client_id={cid}"
+    headers = {"app_id": ak, "app_secret": asec}
+    try:
+        res = SESSION.post(url, headers=headers, timeout=(5, 15))
+        data = res.json() if res.content else {}
+        consent_id = data.get("consentAppId") or data.get("consentId")
+        if res.status_code == 200 and consent_id:
+            login_url = f"https://auth.dhan.co/login/consentApp-login?consentAppId={consent_id}"
+            return login_url, consent_id, None
+        return None, None, f"Dhan auth error (HTTP {res.status_code}): {data or res.text[:200]}"
+    except Exception as e:
+        return None, None, f"Consent request failed: {e}"
+
+
+def dhan_consume_consent(token_id, api_key, api_secret):
+    """Step 3 of DhanHQ v2 API Key OAuth: exchanges tokenId for a 24h accessToken."""
+    tid = str(token_id).strip()
+    ak = str(api_key).strip()
+    asec = str(api_secret).strip()
+    if not (tid and ak and asec):
+        return None, "Missing tokenId, API Key, or API Secret."
+    url = f"https://auth.dhan.co/app/consumeApp-consent?tokenId={tid}"
+    headers = {"app_id": ak, "app_secret": asec}
+    last_err = None
+    for method in (SESSION.post, SESSION.get):
+        try:
+            res = method(url, headers=headers, timeout=(5, 15))
+            data = res.json() if res.content else {}
+            tok = data.get("accessToken") or data.get("access_token")
+            if res.status_code == 200 and tok:
+                return {
+                    "access_token": str(tok).strip(),
+                    "client_id": str(data.get("dhanClientId") or "").strip(),
+                    "expiry": str(data.get("expiryTime") or "").strip()
+                }, None
+            last_err = f"HTTP {res.status_code}: {data or res.text[:200]}"
+        except Exception as e:
+            last_err = str(e)
+    return None, f"Token exchange failed ({last_err})"
+
+
+def dhan_renew_access_token(client_id, access_token):
+    """Extends a still-valid Dhan Web access token by another 24 hours via /v2/RenewToken."""
+    cid = str(client_id).strip()
+    tok = str(access_token).strip()
+    if not (cid and tok):
+        return None, "Client ID and an active Access Token are required to renew."
+    url = "https://api.dhan.co/v2/RenewToken"
+    headers = {"access-token": tok, "dhanClientId": cid}
+    try:
+        res = SESSION.get(url, headers=headers, timeout=(5, 15))
+        data = res.json() if res.content else {}
+        new_tok = data.get("accessToken") or data.get("access_token") or data.get("token")
+        if res.status_code == 200 and new_tok:
+            return {
+                "access_token": str(new_tok).strip(),
+                "expiry": str(data.get("expiryTime") or "").strip()
+            }, None
+        return None, f"RenewToken failed (HTTP {res.status_code}): {data or res.text[:200]}"
+    except Exception as e:
+        return None, f"RenewToken error: {e}"
+
+# -------------------------------------------------------------
 # NETWORK: shared session + global rate limiter (survives Streamlit reruns)
 # -------------------------------------------------------------
 class _RateLimiter:
@@ -2530,8 +2694,155 @@ def eligible_by_price(scan_universe, ltp_map, min_price):
 # 5. SIDEBAR
 # -------------------------------------------------------------
 st.sidebar.title("🔐 DhanHQ API Credentials")
-dhan_client_id = st.sidebar.text_input("Dhan Client ID", type="password")
-dhan_access_token = st.sidebar.text_input("Dhan Access Token", type="password")
+
+# Initialize credential fields once per session from local file / Streamlit Secrets / env / defaults
+if "_creds_loaded" not in st.session_state:
+    _init_creds = load_saved_credentials()
+    st.session_state["dhan_client_id_inp"] = _init_creds["client_id"]
+    st.session_state["dhan_access_token_inp"] = _init_creds["access_token"]
+    st.session_state["dhan_api_key_inp"] = _init_creds["api_key"]
+    st.session_state["dhan_api_secret_inp"] = _init_creds["api_secret"]
+    st.session_state["dhan_token_expiry"] = _init_creds["token_expiry"]
+    st.session_state["dhan_creds_source"] = _init_creds["source"]
+    st.session_state["_creds_loaded"] = True
+
+# Auto-capture ?tokenId=... callback if Dhan OAuth redirected back to this Streamlit URL
+try:
+    _qp_token_id = st.query_params.get("tokenId")
+    if isinstance(_qp_token_id, list):
+        _qp_token_id = _qp_token_id[0] if _qp_token_id else None
+except Exception:
+    _qp_token_id = None
+
+if _qp_token_id and st.session_state.get("_last_consumed_tid") != _qp_token_id:
+    _ak_cb = st.session_state.get("dhan_api_key_inp", "")
+    _as_cb = st.session_state.get("dhan_api_secret_inp", "")
+    if _ak_cb and _as_cb:
+        _exch, _exch_err = dhan_consume_consent(_qp_token_id, _ak_cb, _as_cb)
+        st.session_state["_last_consumed_tid"] = _qp_token_id
+        if _exch:
+            st.session_state["dhan_access_token_inp"] = _exch["access_token"]
+            if _exch.get("client_id"):
+                st.session_state["dhan_client_id_inp"] = _exch["client_id"]
+            st.session_state["dhan_token_expiry"] = _exch.get("expiry", "")
+            st.session_state["dhan_creds_source"] = "API Key OAuth"
+            try:
+                save_local_credentials(
+                    st.session_state["dhan_client_id_inp"],
+                    st.session_state["dhan_access_token_inp"],
+                    _ak_cb, _as_cb, st.session_state["dhan_token_expiry"]
+                )
+            except Exception:
+                pass
+            try:
+                del st.query_params["tokenId"]
+            except Exception:
+                pass
+            st.sidebar.success("Access Token generated & saved via Dhan API Key login!")
+        else:
+            st.sidebar.error(_exch_err)
+
+dhan_client_id = st.sidebar.text_input("Dhan Client ID", type="password", key="dhan_client_id_inp")
+dhan_access_token = st.sidebar.text_input("Dhan Access Token", type="password", key="dhan_access_token_inp")
+
+_src_lbl = st.session_state.get("dhan_creds_source", "none")
+_exp_lbl = st.session_state.get("dhan_token_expiry", "")
+if dhan_client_id and dhan_access_token:
+    _status_txt = f"✅ Credentials ready (source: `{_src_lbl}`)"
+    if _exp_lbl:
+        _status_txt += f" • Expires: `{_exp_lbl}`"
+    st.sidebar.caption(_status_txt)
+elif st.session_state.get("dhan_api_key_inp") and st.session_state.get("dhan_api_secret_inp"):
+    st.sidebar.caption("🔑 API Key loaded — open **API Key Login** below to refresh today's 24h Access Token.")
+
+_cb1, _cb2 = st.sidebar.columns(2)
+with _cb1:
+    if st.button("💾 Save", use_container_width=True, help="Saves credentials locally in .dhan_credentials.json so you don't have to re-type them on restart."):
+        try:
+            save_local_credentials(
+                dhan_client_id, dhan_access_token,
+                st.session_state.get("dhan_api_key_inp", ""),
+                st.session_state.get("dhan_api_secret_inp", ""),
+                st.session_state.get("dhan_token_expiry", "")
+            )
+            st.session_state["dhan_creds_source"] = "local file"
+            st.sidebar.success("Saved locally!")
+        except Exception as e:
+            st.sidebar.error(f"Could not save: {e}")
+with _cb2:
+    if st.button("🔄 Renew 24h", use_container_width=True, help="Extends a still-active Dhan Web Access Token by another 24 hours."):
+        _ren, _ren_err = dhan_renew_access_token(dhan_client_id, dhan_access_token)
+        if _ren:
+            st.session_state["dhan_access_token_inp"] = _ren["access_token"]
+            st.session_state["dhan_token_expiry"] = _ren.get("expiry", "")
+            try:
+                save_local_credentials(
+                    dhan_client_id, _ren["access_token"],
+                    st.session_state.get("dhan_api_key_inp", ""),
+                    st.session_state.get("dhan_api_secret_inp", ""),
+                    _ren.get("expiry", "")
+                )
+            except Exception:
+                pass
+            st.sidebar.success("Token renewed (+24h) & saved!")
+            st.rerun()
+        else:
+            st.sidebar.error(_ren_err)
+
+with st.sidebar.expander("🔑 Login with Dhan API Key & Secret"):
+    st.caption(
+        "DhanHQ v2 API Keys (valid 12 months) generate a 24h Access Token via browser 2FA. "
+        "Store `DHAN_CLIENT_ID`, `DHAN_API_KEY`, `DHAN_API_SECRET` in **Streamlit Secrets** (or save locally) so they auto-load every time."
+    )
+    dhan_api_key = st.text_input("Dhan API Key (app_id)", type="password", key="dhan_api_key_inp")
+    dhan_api_secret = st.text_input("Dhan API Secret (app_secret)", type="password", key="dhan_api_secret_inp")
+
+    if st.button("🔗 Generate Dhan Login Link", use_container_width=True):
+        _login_url, _cid_app, _c_err = dhan_generate_consent_url(dhan_client_id, dhan_api_key, dhan_api_secret)
+        if _login_url:
+            try:
+                save_local_credentials(
+                    dhan_client_id, dhan_access_token, dhan_api_key, dhan_api_secret,
+                    st.session_state.get("dhan_token_expiry", "")
+                )
+            except Exception:
+                pass
+            st.session_state["_dhan_login_url"] = _login_url
+        else:
+            st.error(_c_err)
+
+    if st.session_state.get("_dhan_login_url"):
+        st.link_button("➡️ Open Dhan 2FA Login", st.session_state["_dhan_login_url"], use_container_width=True)
+        st.caption("If your Redirect URL is this app, the token fills in automatically. Otherwise paste the `tokenId` from the redirect URL below:")
+        _manual_tid = st.text_input("Paste tokenId (if redirect is external)", key="dhan_manual_tid")
+        if st.button("⚡ Exchange tokenId for Access Token", use_container_width=True):
+            _ex, _ex_err = dhan_consume_consent(_manual_tid, dhan_api_key, dhan_api_secret)
+            if _ex:
+                st.session_state["dhan_access_token_inp"] = _ex["access_token"]
+                if _ex.get("client_id"):
+                    st.session_state["dhan_client_id_inp"] = _ex["client_id"]
+                st.session_state["dhan_token_expiry"] = _ex.get("expiry", "")
+                st.session_state["dhan_creds_source"] = "API Key OAuth"
+                try:
+                    save_local_credentials(
+                        st.session_state["dhan_client_id_inp"], _ex["access_token"],
+                        dhan_api_key, dhan_api_secret, _ex.get("expiry", "")
+                    )
+                except Exception:
+                    pass
+                st.session_state.pop("_dhan_login_url", None)
+                st.success("Access Token generated & saved!")
+                st.rerun()
+            else:
+                st.error(_ex_err)
+
+    if os.path.exists(CREDS_FILE):
+        if st.button("🧹 Forget Locally Saved Credentials", use_container_width=True):
+            clear_local_credentials()
+            st.session_state["dhan_creds_source"] = "cleared"
+            st.success("Deleted .dhan_credentials.json.")
+            st.rerun()
+
 api_rps = st.sidebar.slider("API speed (requests/sec)", 1, 5, 4,
                             help="Lower this if you see many rate-limit retries after a run.")
 LIMITER.set_rate(api_rps)
