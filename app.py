@@ -1,4 +1,3 @@
-
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -1978,8 +1977,42 @@ def detect_live_htf_demand_zones(df_d, symbol, cmp, tf_kind="weekly",
 
 
 # -------------------------------------------------------------
-# 4. CHRONOLOGICAL BACKTESTER (Standalone + M+D / W+75m / W+125m Confluence + RR & Proximity Rules)
+# 4. DEMAND ZONE BACKTESTER (125m, Daily, Weekly, Monthly + Custom DZ Settings + Entry Age + RSI)
 # -------------------------------------------------------------
+RSI_CONDITION_OPTIONS = ["> 70", "> 60", "> 50", "> 40", "< 50", "< 40", "< 30"]
+BT_TIMEFRAMES = ["125-Min (125m)", "Daily (1D)", "Weekly (1W)", "Monthly (1M)"]
+BT_TF_DEFAULTS = {
+    "125-Min (125m)": {
+        "max_bases": 2, "base_pct": 40.0, "legin_pct": 65.0, "legout_pct": 65.0,
+        "size_ratio_pct": 50.0, "bo_pct": 0.5, "move_pct": 3.5, "min_legouts": 1,
+        "gap_up_pct": 1.5, "buffer_pct": 0.25, "sl_buf_pct": 1.0,
+        "lookback_opts": [180, 365, 90], "lookback_unit": "Days",
+        "default_range_days": 30, "default_exit_idx": 2, "default_intraday_drill": True
+    },
+    "Daily (1D)": {
+        "max_bases": 2, "base_pct": 40.0, "legin_pct": 65.0, "legout_pct": 65.0,
+        "size_ratio_pct": 50.0, "bo_pct": 1.0, "move_pct": 7.0, "min_legouts": 1,
+        "gap_up_pct": 1.5, "buffer_pct": 0.25, "sl_buf_pct": 1.0,
+        "lookback_opts": [3, 5, 2, 10], "lookback_unit": "Years",
+        "default_range_days": 90, "default_exit_idx": 1, "default_intraday_drill": False
+    },
+    "Weekly (1W)": {
+        "max_bases": 2, "base_pct": 45.0, "legin_pct": 55.0, "legout_pct": 60.0,
+        "size_ratio_pct": 40.0, "bo_pct": 2.0, "move_pct": 10.0, "min_legouts": 1,
+        "gap_up_pct": 1.5, "buffer_pct": 0.25, "sl_buf_pct": 1.0,
+        "lookback_opts": [5, 10, 3, 15], "lookback_unit": "Years",
+        "default_range_days": 180, "default_exit_idx": 1, "default_intraday_drill": False
+    },
+    "Monthly (1M)": {
+        "max_bases": 3, "base_pct": 50.0, "legin_pct": 50.0, "legout_pct": 55.0,
+        "size_ratio_pct": 35.0, "bo_pct": 1.0, "move_pct": 8.0, "min_legouts": 1,
+        "gap_up_pct": 1.5, "buffer_pct": 0.25, "sl_buf_pct": 1.0,
+        "lookback_opts": [10, 15, 5, 20], "lookback_unit": "Years",
+        "default_range_days": 365, "default_exit_idx": 2, "default_intraday_drill": False
+    },
+}
+
+
 def _first_true(mask, start=0):
     if start < 0 or start >= len(mask):
         return -1
@@ -2018,43 +2051,133 @@ def _fmt_rr(val):
     return f"1:{int(v)}" if abs(v - round(v)) < 1e-6 else f"1:{v:.2f}".rstrip("0").rstrip(".")
 
 
-def extract_htf_zones_for_backtest(df_htf, df_daily=None, side="long",
-                                   max_bases=3, base_ratio_max=0.50,
-                                   legin_ratio_min=0.50, legin_size_ratio=0.35,
-                                   legout_ratio_min=0.55, bo_pct=0.01,
-                                   min_move_pct=8.0, allow_pause=True,
-                                   date_fmt="%Y-%b"):
-    """Extracts ALL historical Monthly or Weekly Demand (side='long') or Supply (side='short') zones
-    with point-in-time confirmation, invalidation, and first-tap dates (zero look-ahead)."""
-    if df_htf is None or len(df_htf) < 4:
+def matches_zone_age(age_days, age_choice, age_mode="Up to selected age (≤ X mo)"):
+    """Scalar age check matching DZ_AGE_OPTIONS & DZ_AGE_MODES strictly at the time of entry."""
+    if age_choice == "All Ages":
+        return True
+    if age_choice == "More than 1 Year Old":
+        return age_days > 365
+    m = DZ_AGE_MONTH_MAP.get(age_choice)
+    if m is None:
+        return True
+    hi_days = int(round(m * 365.0 / 12.0))
+    lo_days = int(round((m - 1) * 365.0 / 12.0))
+    if age_mode.startswith("Exact age bucket"):
+        return (0 <= age_days <= hi_days) if m == 1 else (lo_days < age_days <= hi_days)
+    if age_mode.startswith("At least"):
+        return age_days >= hi_days
+    return age_days <= hi_days
+
+
+def compute_wilder_rsi(closes, period=14):
+    """Wilder's RMA-smoothed RSI (matches TradingView ta.rsi(close, period))."""
+    c = np.asarray(closes, dtype=float)
+    n = len(c)
+    p = max(2, int(period))
+    rsi = np.full(n, np.nan, dtype=float)
+    if n <= p:
+        return rsi
+    diff = np.diff(c)
+    gains = np.where(diff > 0.0, diff, 0.0)
+    losses = np.where(diff < 0.0, -diff, 0.0)
+
+    avg_gain = float(np.mean(gains[:p]))
+    avg_loss = float(np.mean(losses[:p]))
+    if avg_loss == 0.0:
+        rsi[p] = 100.0 if avg_gain > 0.0 else 50.0
+    else:
+        rs = avg_gain / avg_loss
+        rsi[p] = 100.0 - (100.0 / (1.0 + rs))
+
+    for idx in range(p, n - 1):
+        avg_gain = (avg_gain * (p - 1) + gains[idx]) / p
+        avg_loss = (avg_loss * (p - 1) + losses[idx]) / p
+        if avg_loss == 0.0:
+            rsi[idx + 1] = 100.0 if avg_gain > 0.0 else 50.0
+        else:
+            rs = avg_gain / avg_loss
+            rsi[idx + 1] = 100.0 - (100.0 / (1.0 + rs))
+    return rsi
+
+
+def matches_rsi_condition(rsi_val, cond_str):
+    """Evaluates dropdown RSI conditions like '> 70', '> 60', '> 50', '< 40', etc."""
+    if rsi_val is None or np.isnan(rsi_val):
+        return False
+    parts = str(cond_str).strip().split()
+    if len(parts) != 2:
+        return True
+    op, thr = parts[0], float(parts[1])
+    if op == ">":
+        return rsi_val > thr
+    if op == ">=":
+        return rsi_val >= thr
+    if op == "<":
+        return rsi_val < thr
+    if op == "<=":
+        return rsi_val <= thr
+    return True
+
+
+def _lookup_prior_rsi(rsi_index, rsi_vals, trigger_ts, match_by_date=True):
+    """Zero look-ahead RSI lookup: returns RSI of the most recently completed bar strictly before entry."""
+    if rsi_index is None or rsi_vals is None or len(rsi_vals) == 0:
+        return np.nan
+    if match_by_date:
+        trig_date = trigger_ts.date()
+        # Compare dates strictly prior to entry date
+        pos = int(np.searchsorted(rsi_index, trig_date, side="left")) - 1
+    else:
+        pos = int(rsi_index.searchsorted(trigger_ts, side="left")) - 1
+    if pos < 0:
+        return np.nan
+    val = float(rsi_vals[pos])
+    return val if not np.isnan(val) else np.nan
+
+
+def extract_backtest_zones(df, min_price=60.0, max_bases=2,
+                           base_ratio_max=0.40, legin_ratio_min=0.65,
+                           legout_ratio_min=0.65, legin_size_ratio=0.50,
+                           bo_pct=0.01, min_move_pct=7.0, min_legouts=1,
+                           gap_up_pct=0.015, allow_pause=True,
+                           date_fmt="%Y-%m-%d", side="long",
+                           excluded_dates=None):
+    """Unified vectorized Demand Zone (side='long') / Supply Zone (side='short') extractor for
+    125m, Daily, Weekly, and Monthly backtesting with full user-defined DZ settings."""
+    if df is None or len(df) < 4:
         return []
     short = (side == "short")
 
-    o = df_htf['Open'].to_numpy(dtype=float)
-    h = df_htf['High'].to_numpy(dtype=float)
-    l = df_htf['Low'].to_numpy(dtype=float)
-    c = df_htf['Close'].to_numpy(dtype=float)
-    idx_htf = df_htf.index
-    n = len(df_htf)
+    o = df['Open'].to_numpy(dtype=float)
+    h = df['High'].to_numpy(dtype=float)
+    l = df['Low'].to_numpy(dtype=float)
+    c = df['Close'].to_numpy(dtype=float)
+    n = len(df)
 
     rng = h - l
     rng = np.where(rng == 0, np.nan, rng)
     with np.errstate(invalid='ignore', divide='ignore'):
         ratio = np.abs(c - o) / rng
+        prev_close = np.empty(n)
+        prev_close[0] = np.nan
+        prev_close[1:] = c[:-1]
         is_leg_in = ratio > legin_ratio_min
         is_base = ratio < base_ratio_max
         is_dir = (c < o) if short else (c > o)
-        is_lo = is_dir & (ratio > legout_ratio_min)
+        std_lo = is_dir & (ratio > legout_ratio_min)
+        if gap_up_pct > 0:
+            if short:
+                gap_lo = is_dir & ~np.isnan(prev_close) & (o <= prev_close * (1.0 - gap_up_pct))
+            else:
+                gap_lo = is_dir & ~np.isnan(prev_close) & (o >= prev_close * (1.0 + gap_up_pct))
+        else:
+            gap_lo = np.zeros(n, dtype=bool)
+    is_lo = std_lo | gap_lo
 
-    # Pre-extract daily arrays for mid-month/mid-week invalidation checks
-    has_d = df_daily is not None and not df_daily.empty
-    if has_d:
-        d_idx = df_daily.index
-        d_closes = df_daily['Close'].to_numpy(dtype=float)
-        d_dates = d_idx.date
-
-    zones = []
     max_b = max(1, min(3, int(max_bases)))
+    min_lo = max(1, int(min_legouts))
+    bar_dates = df.index.date if excluded_dates else None
+    patterns = []
 
     for i in range(2, n):
         if not is_lo[i]:
@@ -2075,9 +2198,17 @@ def extract_htf_zones_for_backtest(df_htf, df_daily=None, side="long",
         base_start = i - matched_bc
         base_end = i - 1
 
+        if excluded_dates:
+            if any(bar_dates[k] in excluded_dates for k in range(legin_idx, i + 1)):
+                continue
+
+        base_close = c[base_end]
+        is_gap_first = bool(gap_lo[i])
         legin_range = rng[legin_idx]
-        first_lo_range = rng[i]
-        if np.isnan(legin_range) or np.isnan(first_lo_range) or legin_range < legin_size_ratio * first_lo_range:
+        effective_lo_range = (
+            max(h[i], base_close) - min(l[i], base_close) if is_gap_first else rng[i]
+        )
+        if np.isnan(legin_range) or np.isnan(effective_lo_range) or legin_range < legin_size_ratio * effective_lo_range:
             continue
 
         if short:
@@ -2086,7 +2217,7 @@ def extract_htf_zones_for_backtest(df_htf, df_daily=None, side="long",
                 continue
             proximal = float(np.min(np.minimum(o[base_start:i], c[base_start:i])))
             distal = float(np.max(h[base_start:i]))
-            if proximal <= 0 or distal <= 0 or distal <= proximal:
+            if proximal <= min_price or distal <= min_price or distal <= proximal:
                 continue
         else:
             base_edge = float(np.max(h[base_start:i]))
@@ -2094,247 +2225,199 @@ def extract_htf_zones_for_backtest(df_htf, df_daily=None, side="long",
                 continue
             proximal = float(np.max(np.maximum(o[base_start:i], c[base_start:i])))
             distal = float(np.min(l[base_start:i]))
-            if proximal <= 0 or distal <= 0 or proximal <= distal:
+            if proximal <= min_price or distal <= min_price or proximal <= distal:
                 continue
 
         curr = i
         total_legouts = 1
         pause_used = False
+        gap_used = is_gap_first
         while curr + 1 < n:
             if is_lo[curr + 1]:
+                if gap_lo[curr + 1]:
+                    gap_used = True
                 curr += 1
                 total_legouts += 1
             elif allow_pause and not pause_used and is_base[curr + 1] and (curr + 2 < n) and is_lo[curr + 2]:
+                if gap_lo[curr + 2]:
+                    gap_used = True
                 curr += 2
                 total_legouts += 1
                 pause_used = True
             else:
                 break
 
-        base_close = c[base_end]
+        if total_legouts < min_lo:
+            continue
+
         pct_move = (((base_close - c[curr]) if short else (c[curr] - base_close)) / base_close) * 100.0
         if pct_move < min_move_pct:
             continue
 
-        prox_r = round(proximal, 2)
-        dist_r = round(distal, 2)
-        confirmed_ts = idx_htf[curr]
-        confirmed_date = confirmed_ts.date()
-
-        # Precompute first HTF invalidation & first HTF tap strictly after formation (i + 1 .. n)
-        inv_htf_date = None
-        first_tap_htf_date = None
-        if i + 1 < n:
-            inv_mask = (c[i + 1:] > dist_r) if short else (c[i + 1:] < dist_r)
-            inv_k = _first_true(inv_mask, 0)
-            if inv_k >= 0:
-                inv_htf_date = idx_htf[i + 1 + inv_k].date()
-
-            tap_mask = (h[i + 1:] >= prox_r) if short else (l[i + 1:] <= prox_r)
-            tap_k = _first_true(tap_mask, 0)
-            if tap_k >= 0:
-                first_tap_htf_date = idx_htf[i + 1 + tap_k].date()
-
-        # Also precompute first Daily close invalidation strictly after confirmed_ts
-        inv_daily_date = None
-        if has_d:
-            d_s = int(d_idx.searchsorted(confirmed_ts, side="right"))
-            if d_s < len(d_closes):
-                d_inv_mask = (d_closes[d_s:] > dist_r) if short else (d_closes[d_s:] < dist_r)
-                dk = _first_true(d_inv_mask, 0)
-                if dk >= 0:
-                    inv_daily_date = d_dates[d_s + dk]
-
-        # Earliest invalidation date
-        if inv_htf_date is not None and inv_daily_date is not None:
-            inv_date = min(inv_htf_date, inv_daily_date)
-        else:
-            inv_date = inv_htf_date or inv_daily_date
-
-        # If zone was invalidated while still completing its own leg-out sequence, discard it
-        if inv_date is not None and inv_date <= confirmed_date:
-            continue
+        tags = []
+        if pause_used:
+            tags.append("incl. pause")
+        if gap_used:
+            tags.append("gap-down" if short else "gap-up")
+        legout_label = f"{total_legouts} ({', '.join(tags)})" if tags else str(total_legouts)
 
         if matched_bc == 1:
-            base_label = idx_htf[base_end].strftime(date_fmt)
+            base_date_str = df.index[base_end].strftime(date_fmt)
         else:
-            base_label = f"{idx_htf[base_start].strftime(date_fmt)} to {idx_htf[base_end].strftime(date_fmt)}"
+            base_date_str = f"{df.index[base_start].strftime(date_fmt)} to {df.index[base_end].strftime(date_fmt)}"
 
-        zones.append({
-            "side": side,
-            "base_date": base_label,
-            "proximal": prox_r,
-            "distal": dist_r,
-            "confirmed_date": confirmed_date,
-            "invalidated_date": inv_date,
-            "first_tap_htf_date": first_tap_htf_date,
-            "legouts": f"{total_legouts} (incl. pause)" if pause_used else str(total_legouts),
-            "pct_move": round(pct_move, 2)
+        patterns.append({
+            "first_legout_idx": i,
+            "last_legout_idx": curr,
+            "base_end_ts": df.index[base_end],
+            "confirmed_ts": df.index[curr],
+            "base_date": base_date_str,
+            "proximal": round(proximal, 2),
+            "distal": round(distal, 2),
+            "legout_candles": legout_label,
+            "pct_move": round(pct_move, 2),
+            "side": side
         })
 
-    return zones
+    return patterns
 
 
-def match_htf_confluence_at_entry(htf_zones, ltf_prox, ltf_dist, trigger_date_only,
-                                  side="long",
-                                  proximity_mode="Inside HTF Zone or up to +X% beyond HTF Proximal",
-                                  max_beyond_pct=5.0, min_offset_pct=-100.0,
-                                  require_ltf_dist_inside_htf=True,
-                                  require_untested_htf=True):
-    """Point-in-time check (zero look-ahead) matching an LTF zone against HTF zones confirmed strictly
-    before trigger_date_only and intact before trigger_date_only."""
-    if not htf_zones:
-        return None
-    is_short = (side == "short")
-    best = None
+def backtest_dz_symbol(symbol, sid, access_token, timeframe,
+                       entry_start_dt, entry_end_dt,
+                       # Step 1: Desired DZ settings
+                       min_price=60.0, lookback_val=3, max_bases=2,
+                       base_ratio_max=0.40, legin_ratio_min=0.65, legout_ratio_min=0.65,
+                       legin_size_ratio=0.50, bo_pct=0.01, min_move_pct=7.0, min_legouts=1,
+                       gap_up_pct=0.015, buffer_pct=0.0025, allow_pause=True,
+                       # Step 2: Age at Entry & RSI Filter
+                       age_choice="All Ages", age_mode="Up to selected age (≤ X mo)",
+                       rsi_enabled=False, rsi_condition="> 60",
+                       rsi_tf_choice="Same as Backtest TF", rsi_period=14,
+                       # Step 3: Risk, Exit & Execution Rules
+                       risk_per_trade=5000, exit_strategy_choice="1:2 Target",
+                       custom_rr=3.0, zone_width_thr_pct=2.0, sl_buffer_pct=0.01,
+                       include_shorts=False, use_intraday_drilldown=False,
+                       no_overlapping_trades=True, exclude_special_sessions=True,
+                       entry_before_1230=False, eod_square_off_str="15:15",
+                       latest_eod_entry_str="14:45", deduct_charges=True, slippage_pct=0.0):
+    """Clean chronological Demand Zone backtester for 125m, Daily, Weekly, and Monthly timeframes
+    with user-defined DZ anatomy, DZ Age at Entry filter, and toggleable Wilder RSI filter."""
+    any_api_call = False
+    now_dt = get_ist_now()
 
-    for hz in htf_zones:
-        if hz["side"] != side:
-            continue
-        if hz["confirmed_date"] >= trigger_date_only:
-            continue  # HTF zone not yet confirmed on entry date
-        if hz["invalidated_date"] is not None and hz["invalidated_date"] < trigger_date_only:
-            continue  # HTF zone already broken before entry date
+    is_125m = (timeframe == "125-Min (125m)")
+    is_daily = (timeframe == "Daily (1D)")
+    is_weekly = (timeframe == "Weekly (1W)")
+    is_monthly = (timeframe == "Monthly (1M)")
 
-        was_tested_prior = (
-            hz["first_tap_htf_date"] is not None and hz["first_tap_htf_date"] < trigger_date_only
-        )
-        if require_untested_htf and was_tested_prior:
-            continue
+    # 1. Fetch primary price series (and build zone-formation DataFrame `df_zone` + execution DataFrame `df_exec`)
+    df_d = None
+    if is_125m:
+        hist_start = entry_start_dt - timedelta(days=int(lookback_val))
+        df_zone, called_tf = fetch_dhan_125m_incremental(sid, access_token, hist_start, now_dt)
+        any_api_call = any_api_call or bool(called_tf)
+        if df_zone is None or len(df_zone) < 5:
+            return [], any_api_call
+        df_exec = df_zone
+        exec_is_intra = True
+        zone_date_fmt = "%Y-%m-%d %H:%M"
+        # Fetch daily bars only if cross-timeframe Daily/Weekly/Monthly RSI is enabled
+        if rsi_enabled and rsi_tf_choice != "Same as Backtest TF":
+            rsi_extra_days = 1200 if rsi_tf_choice == "Monthly (1M)" else (450 if rsi_tf_choice == "Weekly (1W)" else 150)
+            df_d, called_d = fetch_dhan_daily_incremental(
+                sid, access_token, entry_start_dt - timedelta(days=rsi_extra_days), now_dt
+            )
+            any_api_call = any_api_call or bool(called_d)
+    else:
+        min_years = int(lookback_val)
+        if rsi_enabled and (rsi_tf_choice == "Monthly (1M)" or (rsi_tf_choice == "Same as Backtest TF" and is_monthly)):
+            min_years = max(min_years, 3)
+        hist_start = max(datetime(1995, 1, 1), entry_start_dt - timedelta(days=int(min_years * 365 + 45)))
+        df_d, called_d = fetch_dhan_daily_incremental(sid, access_token, hist_start, now_dt)
+        any_api_call = any_api_call or bool(called_d)
+        if df_d is None or len(df_d) < 5:
+            return [], any_api_call
 
-        h_prox, h_dist = hz["proximal"], hz["distal"]
-        if is_short:
-            if require_ltf_dist_inside_htf and ltf_dist > h_dist:
-                continue
-            if not require_ltf_dist_inside_htf and ltf_prox > h_dist:
-                continue
-            offset_pct = ((h_prox - ltf_prox) / h_prox) * 100.0
+        df_exec = df_d
+        exec_is_intra = False
+        if is_daily:
+            df_zone = df_d
+            zone_date_fmt = "%Y-%m-%d"
+        elif is_weekly:
+            df_zone, _ = build_weekly_bars(df_d)
+            zone_date_fmt = "%Y-%m-%d"
         else:
-            if require_ltf_dist_inside_htf and ltf_dist < h_dist:
-                continue
-            if not require_ltf_dist_inside_htf and ltf_prox < h_dist:
-                continue
-            offset_pct = ((ltf_prox - h_prox) / h_prox) * 100.0
+            df_zone, _ = build_monthly_bars(df_d)
+            zone_date_fmt = "%Y-%b"
 
-        # Apply user-defined proximity rule
-        if proximity_mode == "Strictly Inside HTF Zone only":
-            if offset_pct > 0.0:
-                continue
-        elif proximity_mode.startswith("Custom Offset Band"):
-            if offset_pct < min_offset_pct or offset_pct > max_beyond_pct:
-                continue
-        else:
-            # Default: Inside HTF Zone or up to +X% beyond HTF Proximal
-            if offset_pct > max_beyond_pct:
-                continue
+        if df_zone is None or len(df_zone) < 4:
+            return [], any_api_call
 
-        is_inside = (offset_pct <= 0.0)
-        prox_cat = "Inside HTF Zone" if is_inside else "Beyond HTF Prox"
-        prox_label = "Inside HTF Zone" if is_inside else f"Beyond HTF Prox (+{offset_pct:.2f}%)"
-        htf_status = "Untested" if not was_tested_prior else "Intact (Tapped)"
+    # 2. Extract Demand Zones (and optional Supply Zones) using user's exact DZ settings
+    zone_special_dates = (
+        get_special_session_dates(df_zone, check_start_time=is_125m)
+        if (exclude_special_sessions and (is_125m or is_daily)) else set()
+    )
+    exec_special_dates = (
+        get_special_session_dates(df_exec, check_start_time=exec_is_intra)
+        if exclude_special_sessions else set()
+    )
 
-        rank_key = (0 if not was_tested_prior else 1, 0 if is_inside else 1, abs(offset_pct))
-        if best is None or rank_key < best[0]:
-            best = (rank_key, hz, prox_cat, prox_label, round(offset_pct, 2), htf_status)
+    all_patterns = []
+    for sd in (["long", "short"] if include_shorts else ["long"]):
+        all_patterns.extend(extract_backtest_zones(
+            df_zone, min_price=min_price, max_bases=max_bases,
+            base_ratio_max=base_ratio_max, legin_ratio_min=legin_ratio_min,
+            legout_ratio_min=legout_ratio_min, legin_size_ratio=legin_size_ratio,
+            bo_pct=bo_pct, min_move_pct=min_move_pct, min_legouts=min_legouts,
+            gap_up_pct=gap_up_pct, allow_pause=allow_pause,
+            date_fmt=zone_date_fmt, side=sd, excluded_dates=zone_special_dates
+        ))
+    if not all_patterns:
+        return [], any_api_call
 
-    if best is None:
-        return None
-    _, hz, prox_cat, prox_label, offset_pct, htf_status = best
-    return {
-        "htf_base_date": hz["base_date"],
-        "htf_proximal": hz["proximal"],
-        "htf_distal": hz["distal"],
-        "htf_status": htf_status,
-        "prox_cat": prox_cat,
-        "prox_label": prox_label,
-        "offset_pct": offset_pct
-    }
+    # 3. Precompute Wilder RSI series (zero look-ahead) on requested RSI timeframe
+    eff_rsi_tf = timeframe if rsi_tf_choice == "Same as Backtest TF" else rsi_tf_choice
+    rsi_index = None
+    rsi_vals = None
+    rsi_match_by_date = True
+    if rsi_enabled or is_125m or df_d is not None:
+        if eff_rsi_tf == "125-Min (125m)":
+            rsi_vals = compute_wilder_rsi(df_zone['Close'].to_numpy(dtype=float), period=rsi_period)
+            rsi_index = df_zone.index
+            rsi_match_by_date = False
+        elif eff_rsi_tf == "Daily (1D)" and df_d is not None and not df_d.empty:
+            rsi_vals = compute_wilder_rsi(df_d['Close'].to_numpy(dtype=float), period=rsi_period)
+            rsi_index = df_d.index.date
+            rsi_match_by_date = True
+        elif eff_rsi_tf == "Weekly (1W)" and df_d is not None and not df_d.empty:
+            df_rw, _ = build_weekly_bars(df_d)
+            if df_rw is not None and len(df_rw) > rsi_period:
+                rsi_vals = compute_wilder_rsi(df_rw['Close'].to_numpy(dtype=float), period=rsi_period)
+                rsi_index = df_rw.index.date
+                rsi_match_by_date = True
+        elif eff_rsi_tf == "Monthly (1M)" and df_d is not None and not df_d.empty:
+            df_rm, _ = build_monthly_bars(df_d)
+            if df_rm is not None and len(df_rm) > rsi_period:
+                rsi_vals = compute_wilder_rsi(df_rm['Close'].to_numpy(dtype=float), period=rsi_period)
+                rsi_index = df_rm.index.date
+                rsi_match_by_date = True
 
+    # 4. Prepare execution & formation arrays (mirrored-space for clean Long/Short support)
+    z_l = df_zone['Low'].to_numpy(dtype=float)
+    z_h = df_zone['High'].to_numpy(dtype=float)
+    z_c = df_zone['Close'].to_numpy(dtype=float)
+    za = {1.0: (z_l, z_c), -1.0: (-z_h, -z_c)}
 
-def compute_available_rr_at_entry(opp_htf_zones, opp_ltf_patterns, tf_closes_raw, tf_idx,
-                                  entry_prox, risk_per_share, trigger_idx, trigger_bar_ts,
-                                  trigger_date_only, side="long",
-                                  rr_check_source="Nearest of HTF or LTF"):
-    """Computes point-in-time available Risk-to-Reward up to the nearest intact opposing Supply Zone
-    (for Longs) or Demand Zone (for Shorts) confirmed strictly before trigger_bar_ts.
-    Returns (avail_rr_float, nearest_opp_prox_or_None, label_str)."""
-    if risk_per_share <= 0:
-        return float("inf"), None, "Blue Sky"
-    is_short = (side == "short")
-    opp_side = "long" if is_short else "short"
-    candidates = []
-
-    use_htf = rr_check_source in ("Nearest of HTF or LTF", "HTF Opposing Zone only")
-    use_ltf = rr_check_source in ("Nearest of HTF or LTF", "LTF Opposing Zone only")
-
-    if use_htf and opp_htf_zones:
-        for hz in opp_htf_zones:
-            if hz["side"] != opp_side:
-                continue
-            if hz["confirmed_date"] >= trigger_date_only:
-                continue
-            if hz["invalidated_date"] is not None and hz["invalidated_date"] < trigger_date_only:
-                continue
-            opx = hz["proximal"]
-            if (is_short and opx < entry_prox) or ((not is_short) and opx > entry_prox):
-                candidates.append(opx)
-
-    if use_ltf and opp_ltf_patterns:
-        for op in opp_ltf_patterns:
-            if op["side"] != opp_side:
-                continue
-            if op["last_legout_idx"] >= trigger_idx:
-                continue
-            opx = round(float(op["proximal"]), 2)
-            odist = round(float(op["distal"]), 2)
-            if (is_short and opx >= entry_prox) or ((not is_short) and opx <= entry_prox):
-                continue
-            # Ensure opposing LTF zone was NOT broken prior to trigger_idx
-            s_chk = op["first_legout_idx"] + 1
-            if s_chk < trigger_idx:
-                sub_c = tf_closes_raw[s_chk:trigger_idx]
-                if is_short:
-                    if (sub_c < odist).any():
-                        continue
-                else:
-                    if (sub_c > odist).any():
-                        continue
-            candidates.append(opx)
-
-    if not candidates:
-        return float("inf"), None, "Blue Sky"
-
-    nearest_opp = max(candidates) if is_short else min(candidates)
-    avail_rr = abs(nearest_opp - entry_prox) / risk_per_share
-    return avail_rr, round(nearest_opp, 2), f"1:{avail_rr:.2f}"
-
-
-def _run_ltf_backtest_on_df(symbol, sid, access_token, df_tf, tf_label, is_intra,
-                            entry_start_dt, entry_end_dt,
-                            risk_per_trade, exit_strategy_choice,
-                            min_price, base_ratio_max, leg_ratio_min,
-                            bo_pct, min_move_pct, gap_up_pct,
-                            buffer_pct, allow_pause,
-                            zone_width_thr_pct=2.0, custom_rr=3.0,
-                            entry_before_1230=False, include_shorts=False,
-                            use_1m_drilldown=True, no_overlapping_trades=True,
-                            eod_square_off_str="15:15", latest_eod_entry_str="14:45",
-                            exclude_special_sessions=True,
-                            deduct_charges=True, slippage_pct=0.0,
-                            # Optional HTF confluence & RR entry filters
-                            htf_label=None, htf_zones=None,
-                            proximity_mode="Inside HTF Zone or up to +X% beyond HTF Proximal",
-                            max_beyond_pct=5.0, min_offset_pct=-100.0,
-                            require_ltf_dist_inside_htf=True, require_untested_htf=True,
-                            sl_basis="LTF Distal ± 1%",
-                            min_avail_rr=0.0, rr_check_source="Nearest of HTF or LTF",
-                            max_risk_pct=0.0,
-                            # Shared 5m cache across 75m/125m runs for the same stock
-                            m5_cache=None):
-    """Core chronological backtester on a single LTF DataFrame (Daily, 75m, or 125m),
-    supporting optional HTF Confluence proximity rules and pre-entry Available RR filtering."""
-    if df_tf is None or len(df_tf) < 5:
-        return [], False
+    n_ex = len(df_exec)
+    ex_o = df_exec['Open'].to_numpy(dtype=float)
+    ex_h = df_exec['High'].to_numpy(dtype=float)
+    ex_l = df_exec['Low'].to_numpy(dtype=float)
+    ex_c = df_exec['Close'].to_numpy(dtype=float)
+    exa = {1.0: (ex_o, ex_l, ex_h, ex_c), -1.0: (-ex_o, -ex_h, -ex_l, -ex_c)}
+    ex_idx = df_exec.index
+    ex_day = ex_idx.normalize().asi8
+    fmt_ex = "%Y-%m-%d %H:%M" if exec_is_intra else "%Y-%m-%d"
 
     dynamic_rr = exit_strategy_choice.startswith("Zone-width RR")
     is_custom_rr = exit_strategy_choice.startswith("Custom Fixed RR")
@@ -2343,6 +2426,8 @@ def _run_ltf_backtest_on_df(symbol, sid, access_token, df_tf, tf_label, is_intra
         base_rr = max(0.5, float(custom_rr))
     elif exit_strategy_choice == "1:1 Target":
         base_rr = 1.0
+    elif exit_strategy_choice == "1:3 Target":
+        base_rr = 3.0
     else:
         base_rr = 2.0
 
@@ -2352,189 +2437,110 @@ def _run_ltf_backtest_on_df(symbol, sid, access_token, df_tf, tf_label, is_intra
         hard_cap = sq_off_hm - 5
         latest_entry_hm = hard_cap if latest_entry_hm is None else min(latest_entry_hm, hard_cap)
 
-    any_api_call = False
-    now_dt = get_ist_now()
+    cutoff = (12 * 60 + 30) if (entry_before_1230 and is_125m) else None
+    if latest_entry_hm is not None:
+        cutoff = latest_entry_hm if cutoff is None else min(cutoff, latest_entry_hm)
 
-    special_dates = (
-        get_special_session_dates(df_tf, check_start_time=is_intra)
-        if exclude_special_sessions else set()
-    )
+    # Lazy 5m intraday cache (fetched only if drilldown enabled & at least one trade passes all filters)
+    m5_loaded = False
+    has5 = False
+    m5a = idx5 = day5 = hm5 = None
 
-    # Extract tradeable LTF patterns
-    sides_to_trade = ["long", "short"] if include_shorts else ["long"]
-    all_patterns = []
-    ltf_by_side = {}
-    for sd in sides_to_trade:
-        pats = extract_all_valid_dz_patterns(
-            df_tf, min_price, base_ratio_max, leg_ratio_min, bo_pct,
-            min_move_pct, gap_up_pct, allow_pause, is_intraday=is_intra, side=sd,
-            excluded_dates=special_dates
-        )
-        ltf_by_side[sd] = pats
-        all_patterns.extend(pats)
-
-    if not all_patterns:
-        return [], any_api_call
-
-    # Extract opposing LTF zones if RR pre-entry check uses LTF opposing zones
-    need_opp_ltf = (min_avail_rr > 0 or htf_label is not None) and (
-        rr_check_source in ("Nearest of HTF or LTF", "LTF Opposing Zone only")
-    )
-    opp_ltf_patterns = []
-    if need_opp_ltf:
-        for sd in sides_to_trade:
-            opp_sd = "short" if sd == "long" else "long"
-            if opp_sd not in ltf_by_side:
-                ltf_by_side[opp_sd] = extract_all_valid_dz_patterns(
-                    df_tf, min_price, base_ratio_max, leg_ratio_min, bo_pct,
-                    min_move_pct, gap_up_pct, allow_pause, is_intraday=is_intra, side=opp_sd,
-                    excluded_dates=special_dates
-                )
-        opp_ltf_patterns = ltf_by_side.get("long", []) + ltf_by_side.get("short", [])
-
-    n = len(df_tf)
-    tf_o = df_tf['Open'].to_numpy(dtype=float)
-    tf_h = df_tf['High'].to_numpy(dtype=float)
-    tf_l = df_tf['Low'].to_numpy(dtype=float)
-    tf_c = df_tf['Close'].to_numpy(dtype=float)
-    tfa = {1.0: (tf_o, tf_l, tf_h, tf_c), -1.0: (-tf_o, -tf_h, -tf_l, -tf_c)}
-    tf_idx = df_tf.index
-    tf_day = tf_idx.normalize().asi8
-    fmt_tf = "%Y-%m-%d %H:%M" if is_intra else "%Y-%m-%d"
-
-    if m5_cache is None:
-        m5_cache = {"loaded": False, "has5": False, "m5a": None, "idx5": None, "day5": None, "hm5": None}
-
-    all_patterns.sort(key=lambda x: (x["first_legout_idx"], x["last_legout_idx"]))
+    all_patterns.sort(key=lambda x: (x["confirmed_ts"], x["first_legout_idx"]))
     trades_found = []
     occupied_intervals = []
-    is_confluence = (htf_label is not None)
 
     for p in all_patterns:
         i = p["first_legout_idx"]
         last = p["last_legout_idx"]
-        if last + 1 >= n:
-            continue
-
-        side = p["side"]
-        is_short = (side == "short")
+        is_short = (p["side"] == "short")
         sign = -1.0 if is_short else 1.0
-        tf_op, tf_lo, tf_hi, tf_cl = tfa[sign]
 
-        proximal_r = round(float(p["proximal"]), 2)
-        distal_r = round(float(p["distal"]), 2)
-        tripwire_r = proximal_r * (1.0 - buffer_pct) if is_short else proximal_r * (1.0 + buffer_pct)
-
-        # Invalidation / touch check during leg-out formation (in mirrored space)
-        proximal, distal, tripwire = sign * proximal_r, sign * distal_r, sign * tripwire_r
-        if last > i and ((tf_cl[i + 1:last + 1] < distal).any() or (tf_lo[i + 1:last + 1] <= tripwire).any()):
+        proximal_r = p["proximal"]
+        distal_r = p["distal"]
+        if is_short:
+            sl_r = round(distal_r * (1.0 + sl_buffer_pct), 2)
+            risk_per_share = round(sl_r - proximal_r, 4)
+            tripwire_r = proximal_r * (1.0 - buffer_pct)
+        else:
+            sl_r = round(distal_r * (1.0 - sl_buffer_pct), 2)
+            risk_per_share = round(proximal_r - sl_r, 4)
+            tripwire_r = proximal_r * (1.0 + buffer_pct)
+        if risk_per_share <= 0:
             continue
 
-        # Locate first chronological touch after leg-out completes
-        t = _first_true(tf_lo <= tripwire, last + 1)
+        width_pct = abs(distal_r - proximal_r) / proximal_r * 100.0
+        rr_ratio = (3.0 if width_pct < zone_width_thr_pct else 2.0) if dynamic_rr else base_rr
+        target_r = round(proximal_r + sign * rr_ratio * risk_per_share, 2)
+
+        proximal, distal = sign * proximal_r, sign * distal_r
+        sl_price, target_price, tripwire = sign * sl_r, sign * target_r, sign * tripwire_r
+
+        # Ensure zone was NOT touched/broken while completing its multi-candle leg-out sequence
+        z_lo, z_cl = za[sign]
+        if last > i and ((z_cl[i + 1:last + 1] < distal).any() or (z_lo[i + 1:last + 1] <= tripwire).any()):
+            continue
+
+        # Locate first execution bar strictly AFTER confirming leg-out closes (zero look-ahead)
+        start_exec = int(ex_idx.searchsorted(p["confirmed_ts"], side="right"))
+        if start_exec >= n_ex:
+            continue
+
+        ex_op, ex_lo, ex_hi, ex_cl = exa[sign]
+        t = _first_true(ex_lo <= tripwire, start_exec)
         if t < 0:
             continue
-        d = _first_true(tf_cl < distal, last + 1)
+        d = _first_true(ex_cl < distal, start_exec)
         if 0 <= d < t:
-            continue  # zone destroyed before it was ever touched
+            continue  # Zone invalidated before first touch
 
-        trigger_bar_ts = tf_idx[t]
+        trigger_bar_ts = ex_idx[t]
         trigger_date_only = trigger_bar_ts.date()
-        if exclude_special_sessions and trigger_date_only in special_dates:
+        if exclude_special_sessions and trigger_date_only in exec_special_dates:
             continue
         if not (entry_start_dt.date() <= trigger_date_only <= entry_end_dt.date()):
             continue
 
-        # --- HTF Confluence Proximity Check (point-in-time at trigger_date_only) ---
-        htf_match = None
-        if is_confluence:
-            htf_match = match_htf_confluence_at_entry(
-                htf_zones, proximal_r, distal_r, trigger_date_only,
-                side=side, proximity_mode=proximity_mode,
-                max_beyond_pct=max_beyond_pct, min_offset_pct=min_offset_pct,
-                require_ltf_dist_inside_htf=require_ltf_dist_inside_htf,
-                require_untested_htf=require_untested_htf
-            )
-            if htf_match is None:
-                continue
-
-        # --- Stop-Loss, Zone Width, Risk %, and Target RR ---
-        sl_anchor_dist = (
-            htf_match["htf_distal"]
-            if (is_confluence and sl_basis.startswith("HTF Distal"))
-            else distal_r
-        )
-        if is_short:
-            sl_r = round(sl_anchor_dist * 1.01, 2)
-            risk_per_share = round(sl_r - proximal_r, 4)
-        else:
-            sl_r = round(sl_anchor_dist * 0.99, 2)
-            risk_per_share = round(proximal_r - sl_r, 4)
-        if risk_per_share <= 0:
+        # --- Check 1: Age of Demand Zone at Time of Entry ---
+        age_at_entry_days = max(0, (trigger_date_only - p["base_end_ts"].date()).days)
+        if not matches_zone_age(age_at_entry_days, age_choice, age_mode):
             continue
 
-        risk_pct = (risk_per_share / proximal_r) * 100.0
-        if max_risk_pct > 0 and risk_pct > max_risk_pct:
+        # --- Check 2: RSI Filter at Time of Entry (Zero Look-Ahead) ---
+        rsi_val = _lookup_prior_rsi(rsi_index, rsi_vals, trigger_bar_ts, match_by_date=rsi_match_by_date)
+        if rsi_enabled and not matches_rsi_condition(rsi_val, rsi_condition):
             continue
 
-        width_pct = abs(distal_r - proximal_r) / proximal_r * 100.0
-        if dynamic_rr:
-            rr_ratio = 3.0 if width_pct < zone_width_thr_pct else 2.0
-        else:
-            rr_ratio = base_rr
-        target_r = round(proximal_r + sign * rr_ratio * risk_per_share, 2)
-        sl_price, target_price = sign * sl_r, sign * target_r
+        # --- Execution: Optional 5m/1m Intraday Drilldown or Direct Bar Replay ---
+        exact_entry_ts = trigger_bar_ts
+        outcome = "Open (Active)"
+        exit_ts_str = "-"
+        exit_price = float(ex_cl[-1])
+        exec_tf_lbl = "125m" if exec_is_intra else "Daily"
+        fill_src = f"{exec_tf_lbl} bars"
 
-        # --- Pre-Entry Available RR Filter (Opposing Supply/Demand Room-to-Move Check) ---
-        avail_rr_val, opp_prox_r, avail_rr_lbl = float("inf"), None, "N/A"
-        if min_avail_rr > 0 or is_confluence:
-            avail_rr_val, opp_prox_r, avail_rr_lbl = compute_available_rr_at_entry(
-                htf_zones, opp_ltf_patterns, tf_c, tf_idx,
-                proximal_r, risk_per_share, t, trigger_bar_ts,
-                trigger_date_only, side=side, rr_check_source=rr_check_source
-            )
-            if min_avail_rr > 0 and avail_rr_val < min_avail_rr:
-                continue
-
-        # 5-min data is fetched lazily, and only for stocks that actually passed all entry rules
-        if not m5_cache["loaded"]:
+        want_5m = bool(use_intraday_drilldown)
+        if want_5m and not m5_loaded:
             fetch_from = datetime.combine(entry_start_dt.date() - timedelta(days=2), datetime.min.time())
             df5, called_5m = fetch_dhan_intraday_incremental(sid, access_token, fetch_from, now_dt, interval="5")
             any_api_call = any_api_call or bool(called_5m)
-            m5_cache["loaded"] = True
+            m5_loaded = True
             if df5 is not None and not df5.empty:
-                m5_cache["has5"] = True
+                has5 = True
                 o5r = df5['Open'].to_numpy(dtype=float)
                 l5r = df5['Low'].to_numpy(dtype=float)
                 h5r = df5['High'].to_numpy(dtype=float)
                 c5r = df5['Close'].to_numpy(dtype=float)
-                m5_cache["m5a"] = {1.0: (o5r, l5r, h5r, c5r), -1.0: (-o5r, -h5r, -l5r, -c5r)}
-                m5_cache["idx5"] = df5.index
-                m5_cache["day5"] = df5.index.normalize().asi8
-                m5_cache["hm5"] = np.asarray(df5.index.hour * 60 + df5.index.minute)
+                m5a = {1.0: (o5r, l5r, h5r, c5r), -1.0: (-o5r, -h5r, -l5r, -c5r)}
+                idx5 = df5.index
+                day5 = idx5.normalize().asi8
+                hm5 = np.asarray(idx5.hour * 60 + idx5.minute)
 
-        has5 = m5_cache["has5"]
-        idx5 = m5_cache["idx5"]
-        day5 = m5_cache["day5"]
-        hm5 = m5_cache["hm5"]
-        m5a = m5_cache["m5a"]
+        use_5m_trade = want_5m and has5 and (trigger_date_only >= idx5[0].date())
 
-        # If trigger date is older than Dhan's available 5m history window, fall back cleanly to LTF bars
-        use_5m_for_trade = has5 and (trigger_date_only >= idx5[0].date())
-
-        cutoff = (12 * 60 + 30) if (entry_before_1230 and is_intra) else None
-        if latest_entry_hm is not None:
-            cutoff = latest_entry_hm if cutoff is None else min(cutoff, latest_entry_hm)
-
-        exact_entry_ts = trigger_bar_ts
-        outcome = "Open (Active)"
-        exit_ts_str = "-"
-        exit_price = float(tf_cl[-1])
-        fill_src = f"{tf_label} bars (older than 5m window)" if (has5 and not use_5m_for_trade) else f"{tf_label} bars (no 5m data)"
-
-        if use_5m_for_trade:
+        if use_5m_trade:
             o5, l5, h5, c5 = m5a[sign]
-            earliest = trigger_bar_ts if is_intra else pd.Timestamp(trigger_date_only).tz_localize(IST)
+            earliest = trigger_bar_ts if exec_is_intra else pd.Timestamp(trigger_date_only).tz_localize(IST)
             s5 = int(idx5.searchsorted(earliest, side="left"))
             trig_day_end5 = int(idx5.searchsorted(
                 pd.Timestamp(trigger_date_only).tz_localize(IST) + pd.Timedelta(days=1), side="left"
@@ -2552,97 +2558,96 @@ def _run_ltf_backtest_on_df(symbol, sid, access_token, df_tf, tf_label, is_intra
                 m5_touch_ts = idx5[e]
                 resolved_on_1m = False
 
-                if use_1m_drilldown:
-                    df1, called_1m = fetch_dhan_1m_for_date(sid, access_token, m5_touch_ts.date())
-                    any_api_call = any_api_call or bool(called_1m)
-                    if df1 is not None and not df1.empty:
-                        o1r = df1['Open'].to_numpy(dtype=float)
-                        l1r = df1['Low'].to_numpy(dtype=float)
-                        h1r = df1['High'].to_numpy(dtype=float)
-                        c1r = df1['Close'].to_numpy(dtype=float)
-                        o1 = -o1r if is_short else o1r
-                        l1 = -h1r if is_short else l1r
-                        h1 = -l1r if is_short else h1r
-                        c1 = -c1r if is_short else c1r
-                        idx1 = df1.index
-                        hm1 = np.asarray(idx1.hour * 60 + idx1.minute)
+                df1, called_1m = fetch_dhan_1m_for_date(sid, access_token, m5_touch_ts.date())
+                any_api_call = any_api_call or bool(called_1m)
+                if df1 is not None and not df1.empty:
+                    o1r = df1['Open'].to_numpy(dtype=float)
+                    l1r = df1['Low'].to_numpy(dtype=float)
+                    h1r = df1['High'].to_numpy(dtype=float)
+                    c1r = df1['Close'].to_numpy(dtype=float)
+                    o1 = -o1r if is_short else o1r
+                    l1 = -h1r if is_short else l1r
+                    h1 = -l1r if is_short else h1r
+                    c1 = -c1r if is_short else c1r
+                    idx1 = df1.index
+                    hm1 = np.asarray(idx1.hour * 60 + idx1.minute)
 
-                        is_close_ts_1m = (
-                            (idx1[0].hour == 9 and idx1[0].minute == 16)
-                            and (idx1[-1].hour == 15 and idx1[-1].minute in (15, 30))
-                        )
-                        search_start_1m = (m5_touch_ts + pd.Timedelta(minutes=1)) if is_close_ts_1m else m5_touch_ts
-                        search_end_1m = m5_touch_ts + pd.Timedelta(minutes=5 if is_close_ts_1m else 4)
-                        s1 = int(idx1.searchsorted(search_start_1m, side="left"))
-                        end_win_1m = int(idx1.searchsorted(search_end_1m, side="right"))
-                        e1_rel = _first_true(l1[s1:end_win_1m] <= tripwire, 0) if s1 < end_win_1m else -1
-                        e1 = (s1 + e1_rel) if e1_rel >= 0 else -1
+                    is_close_ts_1m = (
+                        (idx1[0].hour == 9 and idx1[0].minute == 16)
+                        and (idx1[-1].hour == 15 and idx1[-1].minute in (15, 30))
+                    )
+                    search_start_1m = (m5_touch_ts + pd.Timedelta(minutes=1)) if is_close_ts_1m else m5_touch_ts
+                    search_end_1m = m5_touch_ts + pd.Timedelta(minutes=5 if is_close_ts_1m else 4)
+                    s1 = int(idx1.searchsorted(search_start_1m, side="left"))
+                    end_win_1m = int(idx1.searchsorted(search_end_1m, side="right"))
+                    e1_rel = _first_true(l1[s1:end_win_1m] <= tripwire, 0) if s1 < end_win_1m else -1
+                    e1 = (s1 + e1_rel) if e1_rel >= 0 else -1
 
-                        if e1 >= 0:
-                            resolved_on_1m = True
-                            exact_entry_ts = idx1[e1]
-                            entry_hm = exact_entry_ts.hour * 60 + exact_entry_ts.minute
-                            if cutoff is not None and entry_hm >= cutoff:
+                    if e1 >= 0:
+                        resolved_on_1m = True
+                        exact_entry_ts = idx1[e1]
+                        entry_hm = exact_entry_ts.hour * 60 + exact_entry_ts.minute
+                        if cutoff is not None and entry_hm >= cutoff:
+                            continue
+
+                        if is_eod_exit and sq_off_hm is not None:
+                            max_1m_hm = (
+                                sq_off_hm if is_close_ts_1m
+                                else (sq_off_hm - 1 if sq_off_hm != (15 * 60 + 29) else sq_off_hm)
+                            )
+                            sq_end_1m = int(np.searchsorted(hm1, max_1m_hm, side="right"))
+                            if sq_end_1m <= e1:
                                 continue
+                            last_close_hm_1m = int(hm1[sq_end_1m - 1]) + (0 if is_close_ts_1m else 1)
+                            if (last_close_hm_1m - entry_hm) < 5:
+                                continue
+                        else:
+                            sq_end_1m = len(l1)
 
-                            if is_eod_exit and sq_off_hm is not None:
-                                max_1m_hm = (
-                                    sq_off_hm if is_close_ts_1m
-                                    else (sq_off_hm - 1 if sq_off_hm != (15 * 60 + 29) else sq_off_hm)
-                                )
-                                sq_end_1m = int(np.searchsorted(hm1, max_1m_hm, side="right"))
-                                if sq_end_1m <= e1:
-                                    continue
-                                last_close_hm_1m = int(hm1[sq_end_1m - 1]) + (0 if is_close_ts_1m else 1)
-                                if (last_close_hm_1m - entry_hm) < 5:
-                                    continue
+                        fill_src = "1m"
+                        if o1[e1] <= sl_price:
+                            outcome = "Skipped (Gapped Past SL)"
+                            exit_ts_str = exact_entry_ts.strftime("%Y-%m-%d %H:%M")
+                            exit_price = proximal
+                        elif l1[e1] <= sl_price:
+                            outcome = "Unsuccessful (SL Hit)"
+                            exit_ts_str = exact_entry_ts.strftime("%Y-%m-%d %H:%M")
+                            exit_price = sl_price
+                        elif is_eod_exit:
+                            kind, k = _scan_exit(l1, h1, sl_price, target_price, e1 + 1, sq_end_1m)
+                            if kind == "SL":
+                                outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
+                                exit_ts_str = idx1[k].strftime("%Y-%m-%d %H:%M")
+                            elif kind == "TP":
+                                outcome, exit_price = f"Successful ({_fmt_rr(rr_ratio)} Target)", target_price
+                                exit_ts_str = idx1[k].strftime("%Y-%m-%d %H:%M")
                             else:
-                                sq_end_1m = len(l1)
-
-                            fill_src = "1m"
-                            if o1[e1] <= sl_price:
-                                outcome = "Skipped (Gapped Past SL)"
-                                exit_ts_str = exact_entry_ts.strftime("%Y-%m-%d %H:%M")
-                                exit_price = proximal
-                            elif l1[e1] <= sl_price:
-                                outcome = "Unsuccessful (SL Hit)"
-                                exit_ts_str = exact_entry_ts.strftime("%Y-%m-%d %H:%M")
-                                exit_price = sl_price
-                            elif is_eod_exit:
-                                kind, k = _scan_exit(l1, h1, sl_price, target_price, e1 + 1, sq_end_1m)
-                                if kind == "SL":
-                                    outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
-                                    exit_ts_str = idx1[k].strftime("%Y-%m-%d %H:%M")
-                                elif kind == "TP":
-                                    outcome, exit_price = f"Successful ({_fmt_rr(rr_ratio)} Target)", target_price
-                                    exit_ts_str = idx1[k].strftime("%Y-%m-%d %H:%M")
+                                last_i = sq_end_1m - 1
+                                exit_price = float(c1[last_i])
+                                exit_ts_str = idx1[last_i].strftime("%Y-%m-%d %H:%M")
+                                if exit_price > proximal:
+                                    outcome = "Successful (EOD Close Profit)"
+                                elif exit_price < proximal:
+                                    outcome = "Unsuccessful (EOD Close Loss)"
                                 else:
-                                    last_i = sq_end_1m - 1
-                                    exit_price = float(c1[last_i])
-                                    exit_ts_str = idx1[last_i].strftime("%Y-%m-%d %H:%M")
-                                    if exit_price > proximal:
-                                        outcome = "Successful (EOD Close Profit)"
-                                    elif exit_price < proximal:
-                                        outcome = "Unsuccessful (EOD Close Loss)"
-                                    else:
-                                        outcome = "Breakeven (EOD Close)"
+                                    outcome = "Breakeven (EOD Close)"
+                        else:
+                            kind, k = _scan_exit(l1, h1, sl_price, target_price, e1 + 1, len(l1))
+                            if kind == "SL":
+                                outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
+                                exit_ts_str = idx1[k].strftime("%Y-%m-%d %H:%M")
+                            elif kind == "TP":
+                                outcome, exit_price = f"Successful ({_fmt_rr(rr_ratio)} Target)", target_price
+                                exit_ts_str = idx1[k].strftime("%Y-%m-%d %H:%M")
                             else:
-                                kind, k = _scan_exit(l1, h1, sl_price, target_price, e1 + 1, len(l1))
-                                if kind == "SL":
+                                next_day_s5 = int(np.searchsorted(day5, day5[e], side="right"))
+                                kind5, k5 = _scan_exit(l5, h5, sl_price, target_price, next_day_s5, len(l5))
+                                if kind5 == "SL":
                                     outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
-                                    exit_ts_str = idx1[k].strftime("%Y-%m-%d %H:%M")
-                                elif kind == "TP":
+                                    exit_ts_str = idx5[k5].strftime("%Y-%m-%d %H:%M")
+                                elif kind5 == "TP":
                                     outcome, exit_price = f"Successful ({_fmt_rr(rr_ratio)} Target)", target_price
-                                    exit_ts_str = idx1[k].strftime("%Y-%m-%d %H:%M")
-                                else:
-                                    next_day_s5 = int(np.searchsorted(day5, day5[e], side="right"))
-                                    kind5, k5 = _scan_exit(l5, h5, sl_price, target_price, next_day_s5, len(l5))
-                                    if kind5 == "SL":
-                                        outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
-                                        exit_ts_str = idx5[k5].strftime("%Y-%m-%d %H:%M")
-                                    elif kind5 == "TP":
-                                        outcome, exit_price = f"Successful ({_fmt_rr(rr_ratio)} Target)", target_price
-                                        exit_ts_str = idx5[k5].strftime("%Y-%m-%d %H:%M")
+                                    exit_ts_str = idx5[k5].strftime("%Y-%m-%d %H:%M")
 
                 if not resolved_on_1m:
                     exact_entry_ts = m5_touch_ts
@@ -2698,25 +2703,25 @@ def _run_ltf_backtest_on_df(symbol, sid, access_token, df_tf, tf_label, is_intra
                             outcome, exit_price = f"Successful ({_fmt_rr(rr_ratio)} Target)", target_price
                             exit_ts_str = idx5[k].strftime("%Y-%m-%d %H:%M")
         else:
-            if cutoff is not None and (trigger_bar_ts.hour * 60 + trigger_bar_ts.minute) >= cutoff:
+            if exec_is_intra and cutoff is not None and (trigger_bar_ts.hour * 60 + trigger_bar_ts.minute) >= cutoff:
                 continue
-            if tf_op[t] <= sl_price:
+            if ex_op[t] <= sl_price:
                 outcome = "Skipped (Gapped Past SL)"
-                exit_ts_str = trigger_bar_ts.strftime(fmt_tf)
+                exit_ts_str = trigger_bar_ts.strftime(fmt_ex)
                 exit_price = proximal
             else:
-                end_i = int(np.searchsorted(tf_day, tf_day[t], side="right")) if is_eod_exit else n
-                kind, k = _scan_exit(tf_lo, tf_hi, sl_price, target_price, t, end_i, skip_first_tp=True)
+                end_i = int(np.searchsorted(ex_day, ex_day[t], side="right")) if is_eod_exit else n_ex
+                kind, k = _scan_exit(ex_lo, ex_hi, sl_price, target_price, t, end_i, skip_first_tp=True)
                 if kind == "SL":
                     outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
-                    exit_ts_str = tf_idx[k].strftime(fmt_tf)
+                    exit_ts_str = ex_idx[k].strftime(fmt_ex)
                 elif kind == "TP":
                     outcome = f"Successful ({_fmt_rr(rr_ratio)} Target)"
                     exit_price = target_price
-                    exit_ts_str = tf_idx[k].strftime(fmt_tf)
+                    exit_ts_str = ex_idx[k].strftime(fmt_ex)
                 elif is_eod_exit and end_i > t:
-                    exit_price = float(tf_cl[end_i - 1])
-                    exit_ts_str = tf_idx[end_i - 1].strftime(fmt_tf)
+                    exit_price = float(ex_cl[end_i - 1])
+                    exit_ts_str = ex_idx[end_i - 1].strftime(fmt_ex)
                     if exit_price > proximal:
                         outcome = "Successful (EOD Close Profit)"
                     elif exit_price < proximal:
@@ -2724,7 +2729,7 @@ def _run_ltf_backtest_on_df(symbol, sid, access_token, df_tf, tf_label, is_intra
                     else:
                         outcome = "Breakeven (EOD Close)"
 
-        end_of_data_ts = idx5[-1] if use_5m_for_trade else tf_idx[-1]
+        end_of_data_ts = idx5[-1] if use_5m_trade else ex_idx[-1]
         if exit_ts_str != "-":
             try:
                 ts_parsed = pd.Timestamp(exit_ts_str)
@@ -2759,32 +2764,22 @@ def _run_ltf_backtest_on_df(symbol, sid, access_token, df_tf, tf_label, is_intra
                 charges = 0.0
         net_pnl = round(gross_pnl - charges, 2)
 
-        row_dict = {
+        entry_fmt = "%Y-%m-%d %H:%M" if (use_5m_trade or exec_is_intra) else "%Y-%m-%d"
+        trades_found.append({
             "Symbol": f"NSE:{symbol}",
             "Side": "Short" if is_short else "Long",
-            "Timeframe": tf_label,
-            "Exit Strategy": exit_strategy_choice,
+            "Timeframe": timeframe,
             "Base Date": p["base_date"],
-            "Entry Timestamp": exact_entry_ts.strftime("%Y-%m-%d %H:%M"),
+            "DZ Age at Entry": format_zone_age(age_at_entry_days),
+            "_age_days": age_at_entry_days,
+            "Entry Timestamp": exact_entry_ts.strftime(entry_fmt),
+            f"RSI({rsi_period}) [{eff_rsi_tf.split()[0]}]": round(rsi_val, 2) if not np.isnan(rsi_val) else np.nan,
             "Entry (Proximal)": proximal_r,
             "Distal": distal_r,
             "Stop Loss": sl_r,
             "Zone Width %": round(width_pct, 2),
             "RR": _fmt_rr(rr_ratio),
             "Target": target_r,
-        }
-        if min_avail_rr > 0 or is_confluence:
-            row_dict["Avail RR"] = avail_rr_lbl
-        if is_confluence and htf_match is not None:
-            row_dict["HTF"] = htf_label
-            row_dict["HTF Base Date"] = htf_match["htf_base_date"]
-            row_dict["HTF Proximal"] = htf_match["htf_proximal"]
-            row_dict["HTF Distal"] = htf_match["htf_distal"]
-            row_dict["HTF Status"] = htf_match["htf_status"]
-            row_dict["HTF Proximity"] = htf_match["prox_label"]
-            row_dict["Offset vs HTF Prox %"] = htf_match["offset_pct"]
-
-        row_dict.update({
             "Qty": qty,
             "Status": outcome,
             "Exit Timestamp": exit_ts_str,
@@ -2794,193 +2789,8 @@ def _run_ltf_backtest_on_df(symbol, sid, access_token, df_tf, tf_label, is_intra
             "Net P&L (₹)": net_pnl,
             "Fill Source": fill_src
         })
-        trades_found.append(row_dict)
 
     return trades_found, any_api_call
-
-
-def backtest_symbol_chronological(symbol, sid, access_token, timeframe,
-                                  entry_start_dt, entry_end_dt,
-                                  risk_per_trade, exit_strategy_choice,
-                                  min_price, base_ratio_max, leg_ratio_min,
-                                  bo_pct, min_move_pct, gap_up_pct,
-                                  buffer_pct, allow_pause, zone_width_thr_pct=2.0,
-                                  custom_rr=3.0,
-                                  entry_before_1230=False, include_shorts=False, use_1m_drilldown=True,
-                                  no_overlapping_trades=True,
-                                  eod_square_off_str="15:15",
-                                  latest_eod_entry_str="14:45",
-                                  exclude_special_sessions=True,
-                                  deduct_charges=True,
-                                  slippage_pct=0.0,
-                                  # Pre-entry RR & risk filters
-                                  min_avail_rr=0.0, rr_check_source="Nearest of HTF or LTF",
-                                  max_risk_pct=0.0,
-                                  # Confluence strategy parameters
-                                  htf_years=10, ltf_days=90,
-                                  htf_max_bases=3, htf_base_ratio_max=0.50,
-                                  htf_legin_ratio_min=0.50, htf_legin_size_ratio=0.35,
-                                  htf_legout_ratio_min=0.55, htf_bo_pct=0.01, htf_min_move_pct=8.0,
-                                  bo_pct_75=0.005, move_pct_75=3.0,
-                                  bo_pct_125=0.005, move_pct_125=3.5,
-                                  proximity_mode="Inside HTF Zone or up to +X% beyond HTF Proximal",
-                                  max_beyond_pct=5.0, min_offset_pct=-100.0,
-                                  require_ltf_dist_inside_htf=True, require_untested_htf=True,
-                                  sl_basis="LTF Distal ± 1%"):
-    now_dt = get_ist_now()
-    common_kw = dict(
-        entry_start_dt=entry_start_dt, entry_end_dt=entry_end_dt,
-        risk_per_trade=risk_per_trade, exit_strategy_choice=exit_strategy_choice,
-        min_price=min_price, base_ratio_max=base_ratio_max, leg_ratio_min=leg_ratio_min,
-        gap_up_pct=gap_up_pct, buffer_pct=buffer_pct, allow_pause=allow_pause,
-        zone_width_thr_pct=zone_width_thr_pct, custom_rr=custom_rr,
-        entry_before_1230=entry_before_1230, include_shorts=include_shorts,
-        use_1m_drilldown=use_1m_drilldown, no_overlapping_trades=no_overlapping_trades,
-        eod_square_off_str=eod_square_off_str, latest_eod_entry_str=latest_eod_entry_str,
-        exclude_special_sessions=exclude_special_sessions,
-        deduct_charges=deduct_charges, slippage_pct=slippage_pct,
-        min_avail_rr=min_avail_rr, rr_check_source=rr_check_source, max_risk_pct=max_risk_pct
-    )
-
-    # 1. Standalone Daily or 125-Min
-    if timeframe == "Daily (1D)":
-        hist_start = entry_start_dt - timedelta(days=365 * 2)
-        df_tf, called_tf = fetch_dhan_daily_incremental(sid, access_token, hist_start, now_dt)
-        trades, called_sub = _run_ltf_backtest_on_df(
-            symbol, sid, access_token, df_tf, "Daily (1D)", False,
-            bo_pct=bo_pct, min_move_pct=min_move_pct, **common_kw
-        )
-        return trades, bool(called_tf or called_sub)
-
-    if timeframe == "125-Min (125m)":
-        hist_start = entry_start_dt - timedelta(days=max(90, int(ltf_days)))
-        df_tf, called_tf = fetch_dhan_125m_incremental(sid, access_token, hist_start, now_dt)
-        trades, called_sub = _run_ltf_backtest_on_df(
-            symbol, sid, access_token, df_tf, "125-Min (125m)", True,
-            bo_pct=bo_pct, min_move_pct=min_move_pct, **common_kw
-        )
-        return trades, bool(called_tf or called_sub)
-
-    # 2. Monthly + Daily Confluence (1M + 1D)
-    if timeframe == "Monthly + Daily Confluence (1M + 1D)":
-        hist_start = entry_start_dt - timedelta(days=int(htf_years * 365 + 45))
-        df_d, called_d = fetch_dhan_daily_incremental(sid, access_token, hist_start, now_dt)
-        if df_d is None or len(df_d) < 60:
-            return [], bool(called_d)
-        df_m, _ = build_monthly_bars(df_d)
-        if df_m is None or len(df_m) < 4:
-            return [], bool(called_d)
-
-        # Extract Monthly DZ (and Monthly SZ if shorts enabled OR RR check needs opposing Monthly SZ)
-        htf_sides = ["long", "short"] if (include_shorts or min_avail_rr > 0 or rr_check_source != "LTF Opposing Zone only") else ["long"]
-        htf_zones = []
-        for hsd in htf_sides:
-            htf_zones.extend(extract_htf_zones_for_backtest(
-                df_m, df_daily=df_d, side=hsd,
-                max_bases=htf_max_bases, base_ratio_max=htf_base_ratio_max,
-                legin_ratio_min=htf_legin_ratio_min, legin_size_ratio=htf_legin_size_ratio,
-                legout_ratio_min=htf_legout_ratio_min, bo_pct=htf_bo_pct,
-                min_move_pct=htf_min_move_pct, allow_pause=allow_pause, date_fmt="%Y-%b"
-            ))
-        trade_sides = {"long", "short"} if include_shorts else {"long"}
-        if not any(z["side"] in trade_sides and z["confirmed_date"] < entry_end_dt.date() for z in htf_zones):
-            return [], bool(called_d)
-
-        trades, called_sub = _run_ltf_backtest_on_df(
-            symbol, sid, access_token, df_d, "Monthly + Daily", False,
-            bo_pct=bo_pct, min_move_pct=min_move_pct,
-            htf_label="Monthly", htf_zones=htf_zones,
-            proximity_mode=proximity_mode, max_beyond_pct=max_beyond_pct,
-            min_offset_pct=min_offset_pct, require_ltf_dist_inside_htf=require_ltf_dist_inside_htf,
-            require_untested_htf=require_untested_htf, sl_basis=sl_basis,
-            **common_kw
-        )
-        return trades, bool(called_d or called_sub)
-
-    # 3. Weekly + 75m / 125m Confluence
-    w_hist_start = entry_start_dt - timedelta(days=int(htf_years * 365 + 21))
-    df_d, called_d = fetch_dhan_daily_incremental(sid, access_token, w_hist_start, now_dt)
-    any_api = bool(called_d)
-    if df_d is None or len(df_d) < 30:
-        return [], any_api
-
-    df_w, _ = build_weekly_bars(df_d)
-    if df_w is None or len(df_w) < 4:
-        return [], any_api
-
-    htf_sides = ["long", "short"] if (include_shorts or min_avail_rr > 0 or rr_check_source != "LTF Opposing Zone only") else ["long"]
-    htf_zones = []
-    for hsd in htf_sides:
-        htf_zones.extend(extract_htf_zones_for_backtest(
-            df_w, df_daily=df_d, side=hsd,
-            max_bases=htf_max_bases, base_ratio_max=htf_base_ratio_max,
-            legin_ratio_min=htf_legin_ratio_min, legin_size_ratio=htf_legin_size_ratio,
-            legout_ratio_min=htf_legout_ratio_min, bo_pct=htf_bo_pct,
-            min_move_pct=htf_min_move_pct, allow_pause=allow_pause, date_fmt="%Y-%m-%d"
-        ))
-
-    trade_sides = {"long", "short"} if include_shorts else {"long"}
-    active_w = [
-        z for z in htf_zones
-        if z["side"] in trade_sides
-        and z["confirmed_date"] < entry_end_dt.date()
-        and (z["invalidated_date"] is None or z["invalidated_date"] >= entry_start_dt.date())
-    ]
-    if not active_w:
-        return [], any_api
-
-    # Lossless pre-filter: skip 25m download if Daily prices in the LTF window never approached any active Weekly zone
-    ltf_hist_start = entry_start_dt - timedelta(days=int(ltf_days))
-    ltf_ts_start = pd.Timestamp(ltf_hist_start.date()).tz_localize(IST)
-    ltf_ts_end = pd.Timestamp(entry_end_dt.date()).tz_localize(IST) + pd.Timedelta(hours=23, minutes=59)
-    sub_d = df_d.loc[ltf_ts_start:ltf_ts_end]
-    if not sub_d.empty:
-        max_pct_reach = max(0.0, float(max_beyond_pct))
-        reachable = False
-        long_w = [z for z in active_w if z["side"] == "long"]
-        short_w = [z for z in active_w if z["side"] == "short"]
-        if long_w:
-            max_long_ceil = max(z["proximal"] for z in long_w) * (1.0 + max_pct_reach / 100.0)
-            if float(sub_d["Low"].min()) <= max_long_ceil:
-                reachable = True
-        if (not reachable) and short_w:
-            min_short_floor = min(z["proximal"] for z in short_w) * (1.0 - max_pct_reach / 100.0)
-            if float(sub_d["High"].max()) >= min_short_floor:
-                reachable = True
-        if not reachable:
-            return [], any_api
-
-    df_25, called_25 = fetch_dhan_intraday_incremental(sid, access_token, ltf_hist_start, now_dt, interval="25")
-    any_api = any_api or bool(called_25)
-    if df_25 is None or df_25.empty:
-        return [], any_api
-
-    if timeframe == "Weekly + 75m Confluence (1W + 75m)":
-        ltf_runs = [("Weekly + 75m", build_75m_bars(df_25), bo_pct_75, move_pct_75)]
-    elif timeframe == "Weekly + 125m Confluence (1W + 125m)":
-        ltf_runs = [("Weekly + 125m", build_125m_bars(df_25), bo_pct_125, move_pct_125)]
-    else:
-        ltf_runs = [
-            ("Weekly + 75m", build_75m_bars(df_25), bo_pct_75, move_pct_75),
-            ("Weekly + 125m", build_125m_bars(df_25), bo_pct_125, move_pct_125),
-        ]
-
-    shared_m5 = {"loaded": False, "has5": False, "m5a": None, "idx5": None, "day5": None, "hm5": None}
-    all_trades = []
-    for lbl, df_ltf, l_bo, l_move in ltf_runs:
-        tr, c_sub = _run_ltf_backtest_on_df(
-            symbol, sid, access_token, df_ltf, lbl, True,
-            bo_pct=l_bo, min_move_pct=l_move,
-            htf_label="Weekly", htf_zones=htf_zones,
-            proximity_mode=proximity_mode, max_beyond_pct=max_beyond_pct,
-            min_offset_pct=min_offset_pct, require_ltf_dist_inside_htf=require_ltf_dist_inside_htf,
-            require_untested_htf=require_untested_htf, sl_basis=sl_basis,
-            m5_cache=shared_m5, **common_kw
-        )
-        any_api = any_api or bool(c_sub)
-        all_trades.extend(tr)
-
-    return all_trades, any_api
 
 
 # -------------------------------------------------------------
@@ -4191,267 +4001,220 @@ with tab_wconf:
         st.info("Select your Stock Universe in the sidebar and click **'🌊 Scan Weekly + 75m/125m Confluence'**.")
 
 # =============================================================
-# TAB 5: STRATEGY BACKTESTER
+# TAB 5: STRATEGY BACKTESTER (125m, Daily, Weekly, Monthly DZs)
 # =============================================================
 with tab_bt:
-    st.subheader("🧪 Chronological Strategy Backtester (Standalone + M+D / W+75m/125m Confluence)")
+    st.subheader("🧪 Demand Zone Backtester (125m, Daily, Weekly & Monthly)")
     st.caption(
-        f"Testing Universe: **{selected_universe}** (CMP > ₹{min_cmp:.0f}) • Zero Look-Ahead Point-in-Time HTF Confirmation • "
-        f"Custom RR, Opposing-Zone RR & HTF–LTF Proximity Rules"
+        f"Universe: **{selected_universe}** (CMP > ₹{min_cmp:.0f}) • Zero Look-Ahead Point-in-Time Confirmation • "
+        f"Custom DZ Settings, Entry-Time Zone Age Filter & Toggleable Wilder RSI Filter"
     )
 
-    BT_STRATEGIES = [
-        "Daily (1D)",
-        "125-Min (125m)",
-        "Monthly + Daily Confluence (1M + 1D)",
-        "Weekly + 75m Confluence (1W + 75m)",
-        "Weekly + 125m Confluence (1W + 125m)",
-        "Weekly + 75m/125m Confluence (1W + 75m & 125m)"
-    ]
-    bt_col1, bt_col2, bt_col3, bt_col4 = st.columns([1.35, 1.05, 1.15, 1.55])
-    with bt_col1:
-        bt_tf = st.selectbox("Backtest Strategy / Timeframe", BT_STRATEGIES, index=0, key="bt_tf_select")
-    is_bt_m_conf = (bt_tf == "Monthly + Daily Confluence (1M + 1D)")
-    is_bt_w_conf = bt_tf.startswith("Weekly + ")
-    is_bt_conf = is_bt_m_conf or is_bt_w_conf
-    is_bt_intra = (bt_tf == "125-Min (125m)") or is_bt_w_conf
+    # ---------------------------------------------------------
+    # STEP 1: TIMEFRAME & DESIRED DEMAND ZONE SETTINGS
+    # ---------------------------------------------------------
+    st.markdown("#### 1️⃣ Timeframe & Desired Demand Zone (DZ) Settings")
+    tf_c1, tf_c2, tf_c3, tf_c4 = st.columns([1.3, 1.1, 1.0, 1.1])
+    with tf_c1:
+        bt_tf = st.selectbox("Backtest Timeframe", BT_TIMEFRAMES, index=1, key="bt_tf_select")
+    _tf_def = BT_TF_DEFAULTS[bt_tf]
+    _tf_slug = bt_tf.split()[0]
 
-    with bt_col2:
-        date_mode = st.radio("Entry Date Filter Mode", ["Specific Date", "Date Range"], index=1 if is_bt_conf else 0, horizontal=True, key="bt_date_mode")
-    with bt_col3:
-        risk_per_trade = st.number_input("Risk Per Trade (₹)", min_value=500, max_value=1000000, value=5000, step=500, key="bt_risk")
-    with bt_col4:
+    with tf_c2:
+        bt_lookback = st.selectbox(
+            f"Pre-Entry History Lookback ({_tf_def['lookback_unit']})",
+            _tf_def["lookback_opts"],
+            index=0,
+            format_func=lambda x: f"{x} {_tf_def['lookback_unit']}",
+            key=f"bt_lb_{_tf_slug}",
+            help="How far back before 'Entry From Date' to search for Demand Zone formations."
+        )
+    with tf_c3:
+        bt_max_bases = st.selectbox(
+            "Max Base Candles", [1, 2, 3],
+            index=[1, 2, 3].index(_tf_def["max_bases"]),
+            key=f"bt_max_bases_{_tf_slug}"
+        )
+    with tf_c4:
+        bt_min_legouts = st.selectbox(
+            "Min Leg-Out Candles", [1, 2, 3],
+            index=[1, 2, 3].index(_tf_def["min_legouts"]),
+            key=f"bt_min_lo_{_tf_slug}"
+        )
+
+    dz_r1 = st.columns(5)
+    with dz_r1[0]:
+        bt_base_body_pct = st.number_input("Base Body < %", min_value=5.0, max_value=80.0, value=_tf_def["base_pct"], step=5.0, key=f"bt_base_{_tf_slug}")
+    with dz_r1[1]:
+        bt_legin_body_pct = st.number_input("Leg-In Body > %", min_value=20.0, max_value=95.0, value=_tf_def["legin_pct"], step=5.0, key=f"bt_li_{_tf_slug}")
+    with dz_r1[2]:
+        bt_legout_body_pct = st.number_input("Leg-Out Body > %", min_value=20.0, max_value=95.0, value=_tf_def["legout_pct"], step=5.0, key=f"bt_lo_{_tf_slug}")
+    with dz_r1[3]:
+        bt_size_ratio_pct = st.number_input("Leg-In / Leg-Out Size ≥ %", min_value=0.0, max_value=100.0, value=_tf_def["size_ratio_pct"], step=5.0, key=f"bt_sz_{_tf_slug}")
+    with dz_r1[4]:
+        bt_bo_pct = st.number_input("Breakout Clearance ≥ %", min_value=0.0, max_value=10.0, value=_tf_def["bo_pct"], step=0.25, key=f"bt_bo_{_tf_slug}")
+
+    dz_r2 = st.columns(5)
+    with dz_r2[0]:
+        bt_move_pct = st.number_input("Min Leg-Out Move ≥ %", min_value=0.5, max_value=50.0, value=_tf_def["move_pct"], step=0.5, key=f"bt_mov_{_tf_slug}")
+    with dz_r2[1]:
+        bt_gap_up_pct = st.number_input("Gap-Up Leg-Out ≥ % (0=Off)", min_value=0.0, max_value=10.0, value=_tf_def["gap_up_pct"], step=0.25, key=f"bt_gap_{_tf_slug}")
+    with dz_r2[2]:
+        bt_touch_buf_pct = st.number_input("Proximal Touch Buffer %", min_value=0.0, max_value=2.0, value=_tf_def["buffer_pct"], step=0.05, key=f"bt_buf_{_tf_slug}")
+    with dz_r2[3]:
+        bt_sl_buf_pct = st.number_input("SL Buffer Beyond Distal %", min_value=0.0, max_value=5.0, value=_tf_def["sl_buf_pct"], step=0.25, key=f"bt_slbuf_{_tf_slug}")
+    with dz_r2[4]:
+        bt_allow_pause = st.selectbox("Allow 1 Pause Base Candle", [True, False], index=0, key=f"bt_pause_{_tf_slug}")
+
+    # ---------------------------------------------------------
+    # STEP 2: AGE OF DZ AT ENTRY & RSI FILTER
+    # ---------------------------------------------------------
+    st.markdown("---")
+    st.markdown("#### 2️⃣ Demand Zone Age at Time of Entry & RSI Filter")
+    f_c1, f_c2, f_c3, f_c4 = st.columns([1.25, 1.25, 1.25, 1.25])
+    with f_c1:
+        bt_age_choice = st.selectbox(
+            "Age of DZ at Time of Entry",
+            DZ_AGE_OPTIONS,
+            index=0,
+            key="bt_entry_age_choice",
+            help="Measured strictly on the entry date: (Entry Date − Base End Date)."
+        )
+        if bt_age_choice not in ("All Ages", "More than 1 Year Old"):
+            bt_age_mode = st.selectbox(
+                "Age Match Mode",
+                DZ_AGE_MODES,
+                index=0,
+                key="bt_entry_age_mode",
+                help="Choose whether e.g. '3 Months Old' means ≤ 3 mo, exact 2–3 mo bucket, or ≥ 3 mo."
+            )
+        else:
+            bt_age_mode = DZ_AGE_MODES[0]
+    with f_c2:
+        bt_rsi_enabled = st.toggle(
+            "Enable RSI Filter",
+            value=False,
+            key="bt_rsi_toggle",
+            help="Turn ON to filter entries by Wilder RSI on the last completed bar strictly before entry (zero look-ahead). Turn OFF to ignore RSI."
+        )
+        bt_rsi_cond = st.selectbox(
+            "RSI Threshold",
+            RSI_CONDITION_OPTIONS,
+            index=1,  # default "> 60"
+            disabled=not bt_rsi_enabled,
+            key="bt_rsi_cond"
+        )
+    with f_c3:
+        bt_rsi_tf = st.selectbox(
+            "RSI Timeframe",
+            ["Same as Backtest TF", "Daily (1D)", "Weekly (1W)", "Monthly (1M)"],
+            index=0,
+            disabled=not bt_rsi_enabled,
+            key="bt_rsi_tf",
+            help="Evaluate Wilder RSI on the backtest timeframe itself or on a higher timeframe (e.g., Monthly RSI > 60)."
+        )
+        bt_rsi_period = st.number_input(
+            "RSI Period",
+            min_value=2, max_value=50, value=14, step=1,
+            disabled=not bt_rsi_enabled,
+            key="bt_rsi_period"
+        )
+    with f_c4:
+        bt_include_shorts = st.checkbox("Also backtest SHORTS (supply zones)", value=False, key="bt_shorts")
+        bt_no_overlap = st.checkbox("Prevent overlapping trades on same stock", value=True, key="bt_no_overlap")
+        bt_exclude_special = st.checkbox("Exclude weekend / Muhurat sessions", value=True, key="bt_no_muhurat")
+        bt_intraday_drill = st.checkbox(
+            "Use 5m/1m intraday precision fills",
+            value=_tf_def["default_intraday_drill"],
+            key=f"bt_drill_{_tf_slug}",
+            help="Recommended ON for 125m; keep OFF for fast multi-year Weekly/Monthly backtests from Daily cache."
+        )
+
+    # ---------------------------------------------------------
+    # STEP 3: ENTRY WINDOW, RISK, EXIT STRATEGY & RUN
+    # ---------------------------------------------------------
+    st.markdown("---")
+    st.markdown("#### 3️⃣ Entry Date Window, Risk & Exit Strategy")
+    ex_c1, ex_c2, ex_c3, ex_c4 = st.columns([1.15, 1.35, 1.25, 1.25])
+    with ex_c1:
+        bt_risk = st.number_input("Risk Per Trade (₹)", min_value=500, max_value=1000000, value=5000, step=500, key="bt_risk")
+        bt_deduct_charges = st.checkbox(
+            "Deduct Dhan Charges (MIS / Delivery)", value=True, key="bt_charges",
+            help="Same-day trades deduct Dhan Intraday MIS charges; multi-day Longs automatically apply Equity Delivery charges (₹0 brokerage + 0.1% STT)."
+        )
+        bt_slippage = st.number_input("Slippage % per leg", min_value=0.0, max_value=1.0, value=0.0, step=0.02, key="bt_slip")
+    with ex_c2:
         exit_options = [
             "1:1 Target",
             "1:2 Target",
-            "1:2 or Exit at End of Day",
-            "Zone-width RR (1:3 narrow, 1:2 wide)",
-            "Zone-width RR (1:3 narrow, 1:2 wide) or Exit at End of Day",
+            "1:3 Target",
             "Custom Fixed RR",
-            "Custom Fixed RR or Exit at End of Day"
+            "Zone-width RR (1:3 narrow, 1:2 wide)",
+            "1:2 or Exit at End of Day",
+            "Zone-width RR (1:3 narrow, 1:2 wide) or Exit at End of Day",
+            "Custom Fixed RR or Exit at End of Day",
         ]
-        default_exit_idx = 5 if is_bt_m_conf else 2
-        exit_strategy = st.selectbox(
-            "Exit / Target RR Strategy",
+        bt_exit_strategy = st.selectbox(
+            "Exit / Target Strategy",
             exit_options,
-            index=default_exit_idx,
-            key=f"bt_exit_{'md' if is_bt_m_conf else 'std'}",
-            help="Choose fixed RR (1:1, 1:2, Custom Fixed RR), dynamic Zone-width RR (1:3 narrow / 1:2 wide), with or without MIS End-of-Day square-off."
+            index=_tf_def["default_exit_idx"] if bt_tf != "125-Min (125m)" else 5,
+            key=f"bt_exit_{_tf_slug}"
         )
-
-    # --- Entry Rules Row: RR Rules & Execution Controls ---
-    st.markdown("##### 🎯 Entry Rules: Risk-to-Reward (RR) & Execution")
-    rr_c1, rr_c2, rr_c3, rr_c4 = st.columns([1.15, 1.15, 1.25, 1.45])
-    with rr_c1:
-        custom_rr = st.number_input(
+        bt_custom_rr = st.number_input(
             "Custom Target RR (1:X)", min_value=0.5, max_value=15.0, value=3.0, step=0.25,
-            disabled=not exit_strategy.startswith("Custom Fixed RR"),
-            key="bt_custom_rr",
-            help="Active when Exit Strategy is 'Custom Fixed RR' or 'Custom Fixed RR or Exit at End of Day'."
+            disabled=not bt_exit_strategy.startswith("Custom Fixed RR"),
+            key="bt_custom_rr"
         )
-        zone_thr = st.number_input(
+        bt_zone_thr = st.number_input(
             "Zone Width Threshold % (Zone-width RR)", min_value=0.1, value=2.0, step=0.25,
-            disabled=not exit_strategy.startswith("Zone-width RR"),
+            disabled=not bt_exit_strategy.startswith("Zone-width RR"),
             key="bt_zone_thr"
         )
-    with rr_c2:
-        min_avail_rr = st.number_input(
-            "Min Available RR to Opposing Zone (0 = Off)", min_value=0.0, max_value=15.0, value=0.0, step=0.5,
-            key="bt_min_avail_rr",
-            help="Pre-entry RR filter: skips entries if the room to the nearest intact opposing Supply/Demand zone is less than 1:X (Blue Sky always passes)."
-        )
-        rr_source_opts = (
-            ["Nearest of HTF or LTF", "HTF Opposing Zone only", "LTF Opposing Zone only"]
-            if is_bt_conf else ["LTF Opposing Zone only"]
-        )
-        rr_check_source = st.selectbox(
-            "Opposing Zone for RR Check", rr_source_opts, index=0,
-            key=f"bt_rr_src_{'conf' if is_bt_conf else 'std'}"
-        )
-    with rr_c3:
-        max_risk_pct = st.number_input(
-            "Max SL Risk Distance % (0 = Off)", min_value=0.0, max_value=25.0, value=0.0, step=0.5,
-            key="bt_max_risk_pct",
-            help="Skips setups whose Entry-to-Stop-Loss distance exceeds X% of Entry price."
-        )
-        is_eod_ui = exit_strategy.endswith("End of Day")
-        eod_square_off = st.selectbox(
+    with ex_c3:
+        is_eod_ui = bt_exit_strategy.endswith("End of Day")
+        bt_eod_sq = st.selectbox(
             "MIS Square-Off Time (EOD strategies)",
             ["15:10", "15:15", "15:20", "15:30 (Market Close)"],
             index=1, disabled=not is_eod_ui, key="bt_eod_sq"
         )
-        latest_eod_entry = st.selectbox(
+        bt_eod_cut = st.selectbox(
             "Latest Allowed Entry (EOD strategies)",
             ["12:30", "14:00", "14:30", "14:45", "15:00", "No Cutoff"],
             index=3, disabled=not is_eod_ui, key="bt_eod_cut"
         )
-    with rr_c4:
-        entry_before_1230 = st.checkbox(
-            "Intraday LTF: entries before 12:30 PM only", value=False,
-            disabled=not is_bt_intra, key="bt_before_1230",
-            help="Applies to 75m and 125m backtests. Skips entries at or after 12:30 PM IST."
+        bt_before_1230 = st.checkbox(
+            "125m: entries before 12:30 PM only", value=False,
+            disabled=(bt_tf != "125-Min (125m)"), key="bt_before_1230"
         )
-        include_shorts = st.checkbox(
-            "Also backtest SHORTS (supply zones)", value=False, key="bt_shorts",
-            help="For Confluence strategies, pairs HTF Supply Zones with LTF Supply Zones using mirrored proximity rules."
-        )
-        use_1m_drilldown = st.checkbox("1-Min precision fills (prevent intra-bar bias)", value=True, key="bt_1m")
-        no_overlapping_trades = st.checkbox("Prevent overlapping trades on same stock", value=True, key="bt_no_overlap")
-        exclude_special_sessions = st.checkbox("Exclude weekend / Muhurat sessions", value=True, key="bt_no_muhurat")
-        deduct_charges = st.checkbox(
-            "Deduct Dhan Charges (Intraday MIS / Delivery)", value=True, key="bt_charges",
-            help="Same-day trades deduct Dhan Intraday MIS charges; multi-day Longs automatically apply Dhan Equity Delivery charges (₹0 brokerage + 0.1% STT)."
-        )
-        slippage_pct = st.number_input("Slippage % per leg (optional)", min_value=0.0, max_value=1.0, value=0.0, step=0.02, key="bt_slip")
+    with ex_c4:
+        bt_date_mode = st.radio("Entry Date Mode", ["Date Range", "Specific Date"], horizontal=True, key="bt_date_mode")
+        today_dt = get_ist_now().date()
+        def_days = _tf_def["default_range_days"]
+        if bt_date_mode == "Specific Date":
+            spec_dt = st.date_input("Entry Date", value=today_dt - timedelta(days=5), max_value=today_dt, key="bt_spec_date")
+            if isinstance(spec_dt, tuple):
+                spec_dt = spec_dt[0] if spec_dt else today_dt
+            if spec_dt is None:
+                spec_dt = today_dt
+            entry_start = datetime.combine(spec_dt, datetime.min.time())
+            entry_end = datetime.combine(spec_dt, datetime.max.time())
+        else:
+            s_dt = st.date_input("Entry From Date", value=today_dt - timedelta(days=def_days), max_value=today_dt, key=f"bt_start_{_tf_slug}")
+            e_dt = st.date_input("Entry To Date", value=today_dt, max_value=today_dt, key="bt_end_date")
+            if s_dt is None:
+                s_dt = today_dt - timedelta(days=def_days)
+            if e_dt is None:
+                e_dt = today_dt
+            entry_start = datetime.combine(s_dt, datetime.min.time())
+            entry_end = datetime.combine(e_dt, datetime.max.time())
 
-    # --- Confluence Proximity & HTF Rules (shown when M+D or W+75m/125m is selected) ---
-    htf_years = 10 if is_bt_m_conf else 3
-    ltf_days = 90
-    htf_max_bases = 3 if is_bt_m_conf else 2
-    htf_base_pct = 50.0 if is_bt_m_conf else 45.0
-    htf_legin_pct = 50.0 if is_bt_m_conf else 55.0
-    htf_legin_size = 0.35 if is_bt_m_conf else 0.40
-    htf_legout_pct = 55.0 if is_bt_m_conf else 60.0
-    htf_bo_pct_val = 1.0 if is_bt_m_conf else 2.0
-    htf_move_pct_val = 8.0 if is_bt_m_conf else 10.0
-    bt_bo_75 = 0.5
-    bt_move_75 = 3.0
-    bt_bo_125 = 0.5
-    bt_move_125 = 3.5
-    bt_d_bo_conf = 1.0
-    bt_d_move_conf = 7.0
-    proximity_mode = "Inside HTF Zone or up to +X% beyond HTF Proximal"
-    max_beyond_pct = 5.0
-    min_offset_pct = -100.0
-    require_ltf_dist_inside_htf = True
-    require_untested_htf = True
-    sl_basis = "LTF Distal ± 1% (Tighter SL, Higher RR)"
-
-    if is_bt_conf:
-        htf_name_ui = "Monthly" if is_bt_m_conf else "Weekly"
-        ltf_name_ui = "Daily" if is_bt_m_conf else ("75m" if "75m Confluence" in bt_tf else ("125m" if "125m Confluence" in bt_tf else "75m / 125m"))
-        st.markdown(f"##### 🏔️ {htf_name_ui} ↔ {ltf_name_ui} Proximity & HTF Entry Rules")
-        p_c1, p_c2, p_c3, p_c4 = st.columns([1.45, 1.05, 1.15, 1.35])
-        with p_c1:
-            proximity_mode = st.selectbox(
-                f"Proximity of {ltf_name_ui} DZ w.r.t. {htf_name_ui} DZ",
-                [
-                    "Inside HTF Zone or up to +X% beyond HTF Proximal",
-                    "Strictly Inside HTF Zone only",
-                    "Custom Offset Band (Min % to Max % vs HTF Proximal)"
-                ],
-                index=0, key="bt_prox_mode",
-                help="Offset % = (LTF Proximal - HTF Proximal) / HTF Proximal × 100 (≤ 0% means inside HTF zone; > 0% means above HTF proximal for longs)."
-            )
-            sl_basis = st.selectbox(
-                "Stop-Loss Basis",
-                ["LTF Distal ± 1% (Tighter SL, Higher RR)", "HTF Distal ± 1% (Wider HTF Floor SL)"],
-                index=0, key="bt_sl_basis"
-            )
-        with p_c2:
-            max_beyond_pct = st.number_input(
-                "Max Offset Beyond HTF Prox (%)", min_value=-20.0, max_value=30.0, value=5.0, step=0.5,
-                disabled=(proximity_mode == "Strictly Inside HTF Zone only"),
-                key="bt_max_beyond"
-            )
-            if proximity_mode.startswith("Custom Offset Band"):
-                min_offset_pct = st.number_input(
-                    "Min Offset vs HTF Prox (%)", min_value=-50.0, max_value=20.0, value=-5.0, step=0.5,
-                    key="bt_min_offset",
-                    help="Negative % = inside the HTF zone below HTF Proximal (e.g., -5% to +5%)."
-                )
-        with p_c3:
-            if is_bt_m_conf:
-                htf_years = st.selectbox("Monthly Lookback", [10, 15, 5], index=0, format_func=lambda x: f"{x} Years", key="bt_m_years")
-            else:
-                htf_years = st.selectbox("Weekly Lookback", [3, 5, 2, 10], index=0, format_func=lambda x: f"{x} Years", key="bt_w_years")
-                ltf_days = st.selectbox("75m/125m Pre-Window Lookback", [90, 180, 365], index=0, format_func=lambda x: f"{x} Days before From Date", key="bt_ltf_days")
-        with p_c4:
-            require_ltf_dist_inside_htf = st.checkbox(
-                f"Require {ltf_name_ui} Distal inside {htf_name_ui} Distal", value=True, key="bt_req_dist_in",
-                help="Ensures the LTF stop-loss floor stays protected above the HTF Distal line (or below HTF Distal ceiling for shorts)."
-            )
-            require_untested_htf = st.checkbox(
-                f"Require Untested {htf_name_ui} Zone at Entry", value=True, key="bt_req_htf_untested",
-                help="On = HTF zone must not have been tapped in any earlier completed month/week prior to entry. Off = also tests bounces off intact tapped HTF zones."
-            )
-
-        with st.expander(f"⚙️ {htf_name_ui} & {ltf_name_ui} Zone Quality Thresholds"):
-            q1, q2, q3, q4, q5, q6 = st.columns(6)
-            with q1:
-                htf_max_bases = st.selectbox(f"Max {htf_name_ui} Bases", [3, 2, 1], index=(0 if is_bt_m_conf else 1), key=f"bt_hbases_{htf_name_ui}")
-            with q2:
-                htf_base_pct = st.number_input(f"{htf_name_ui} Base < %", value=(50.0 if is_bt_m_conf else 45.0), step=5.0, key=f"bt_hbase_{htf_name_ui}")
-            with q3:
-                htf_legin_pct = st.number_input(f"{htf_name_ui} Leg-In > %", value=(50.0 if is_bt_m_conf else 55.0), step=5.0, key=f"bt_hli_{htf_name_ui}")
-            with q4:
-                htf_legout_pct = st.number_input(f"{htf_name_ui} Leg-Out > %", value=(55.0 if is_bt_m_conf else 60.0), step=5.0, key=f"bt_hlo_{htf_name_ui}")
-            with q5:
-                htf_bo_pct_val = st.number_input(f"{htf_name_ui} BO ≥ %", value=(1.0 if is_bt_m_conf else 2.0), step=0.5, key=f"bt_hbo_{htf_name_ui}")
-            with q6:
-                htf_move_pct_val = st.number_input(f"{htf_name_ui} Move ≥ %", value=(8.0 if is_bt_m_conf else 10.0), step=1.0, key=f"bt_hmov_{htf_name_ui}")
-
-            if is_bt_m_conf:
-                lq1, lq2 = st.columns(2)
-                with lq1:
-                    bt_d_bo_conf = st.number_input("Daily Breakout ≥ %", value=1.0, step=0.25, key="bt_d_bo_conf")
-                with lq2:
-                    bt_d_move_conf = st.number_input("Daily Min Move ≥ %", value=7.0, step=0.5, key="bt_d_move_conf")
-            else:
-                lq1, lq2, lq3, lq4 = st.columns(4)
-                with lq1:
-                    bt_bo_75 = st.number_input("75m Breakout ≥ %", value=0.5, step=0.1, key="bt_bo_75")
-                with lq2:
-                    bt_move_75 = st.number_input("75m Min Move ≥ %", value=3.0, step=0.25, key="bt_move_75")
-                with lq3:
-                    bt_bo_125 = st.number_input("125m Breakout ≥ %", value=0.5, step=0.1, key="bt_bo_125")
-                with lq4:
-                    bt_move_125 = st.number_input("125m Min Move ≥ %", value=3.5, step=0.25, key="bt_move_125")
-
-    d_col1, d_col2, d_col3 = st.columns([1.2, 1.2, 1.6])
-    today_dt = get_ist_now().date()
-    default_range_days = 180 if is_bt_m_conf else 30
-    if date_mode == "Specific Date":
-        with d_col1:
-            specific_entry_date = st.date_input("Select Entry Date", value=today_dt - timedelta(days=5), max_value=today_dt, key="bt_spec_date")
-            if isinstance(specific_entry_date, tuple):
-                specific_entry_date = specific_entry_date[0] if specific_entry_date else today_dt
-            if specific_entry_date is None:
-                specific_entry_date = today_dt
-            entry_start = datetime.combine(specific_entry_date, datetime.min.time())
-            entry_end = datetime.combine(specific_entry_date, datetime.max.time())
-        with d_col2:
-            st.write("")
-    else:
-        with d_col1:
-            start_entry_date = st.date_input("Entry From Date", value=today_dt - timedelta(days=default_range_days), max_value=today_dt, key=f"bt_start_{'md' if is_bt_m_conf else 'std'}")
-        with d_col2:
-            end_entry_date = st.date_input("Entry To Date", value=today_dt, max_value=today_dt, key="bt_end_date")
-        if start_entry_date is None:
-            start_entry_date = today_dt - timedelta(days=default_range_days)
-        if end_entry_date is None:
-            end_entry_date = today_dt
-        entry_start = datetime.combine(start_entry_date, datetime.min.time())
-        entry_end = datetime.combine(end_entry_date, datetime.max.time())
-
-    with d_col3:
-        st.write("")
-        run_bt = st.button("🔬 Run Chronological Backtest", type="primary", use_container_width=True)
-
-    if is_bt_m_conf:
-        bt_bo, bt_move = bt_d_bo_conf / 100.0, bt_d_move_conf
-    elif bt_tf == "Daily (1D)":
-        bt_bo, bt_move = 0.01, 7.0
-    else:
-        bt_bo, bt_move = 0.005, 3.5
+    run_bt = st.button(f"🔬 Run {bt_tf} Demand Zone Backtest", type="primary", use_container_width=True, key="run_bt_btn")
 
     if run_bt:
         if not dhan_client_id or not dhan_access_token:
             st.error("Please log in using **🔑 Login with Dhan API Key** in the left sidebar first.")
         elif entry_start > entry_end:
             st.error("'Entry From Date' cannot be after 'Entry To Date'.")
-        elif is_bt_conf and proximity_mode.startswith("Custom Offset Band") and min_offset_pct > max_beyond_pct:
-            st.error("'Min Offset vs HTF Prox (%)' cannot be greater than 'Max Offset Beyond HTF Prox (%)'.")
         else:
             scan_universe = mapped_stocks[:max_stocks]
             sec_ids = [sid for _, sid in scan_universe]
@@ -4463,32 +4226,29 @@ with tab_bt:
             def bt_work(item):
                 sym, sid = item
                 try:
-                    trades, called = backtest_symbol_chronological(
+                    trades, called = backtest_dz_symbol(
                         sym, sid, dhan_access_token, bt_tf, entry_start, entry_end,
-                        risk_per_trade=risk_per_trade, exit_strategy_choice=exit_strategy,
-                        min_price=min_cmp, base_ratio_max=base_body_pct / 100.0,
-                        leg_ratio_min=leg_body_pct / 100.0, bo_pct=bt_bo, min_move_pct=bt_move,
-                        gap_up_pct=gap_up_min_pct / 100.0, buffer_pct=test_buffer_pct / 100.0,
-                        allow_pause=allow_pause_candle, zone_width_thr_pct=zone_thr,
-                        custom_rr=custom_rr,
-                        entry_before_1230=entry_before_1230, include_shorts=include_shorts,
-                        use_1m_drilldown=use_1m_drilldown, no_overlapping_trades=no_overlapping_trades,
-                        eod_square_off_str=eod_square_off, latest_eod_entry_str=latest_eod_entry,
-                        exclude_special_sessions=exclude_special_sessions,
-                        deduct_charges=deduct_charges, slippage_pct=slippage_pct,
-                        min_avail_rr=min_avail_rr, rr_check_source=rr_check_source,
-                        max_risk_pct=max_risk_pct,
-                        htf_years=htf_years, ltf_days=ltf_days,
-                        htf_max_bases=htf_max_bases, htf_base_ratio_max=htf_base_pct / 100.0,
-                        htf_legin_ratio_min=htf_legin_pct / 100.0, htf_legin_size_ratio=htf_legin_size,
-                        htf_legout_ratio_min=htf_legout_pct / 100.0, htf_bo_pct=htf_bo_pct_val / 100.0,
-                        htf_min_move_pct=htf_move_pct_val,
-                        bo_pct_75=bt_bo_75 / 100.0, move_pct_75=bt_move_75,
-                        bo_pct_125=bt_bo_125 / 100.0, move_pct_125=bt_move_125,
-                        proximity_mode=proximity_mode, max_beyond_pct=max_beyond_pct,
-                        min_offset_pct=min_offset_pct,
-                        require_ltf_dist_inside_htf=require_ltf_dist_inside_htf,
-                        require_untested_htf=require_untested_htf, sl_basis=sl_basis
+                        min_price=min_cmp, lookback_val=bt_lookback, max_bases=bt_max_bases,
+                        base_ratio_max=bt_base_body_pct / 100.0,
+                        legin_ratio_min=bt_legin_body_pct / 100.0,
+                        legout_ratio_min=bt_legout_body_pct / 100.0,
+                        legin_size_ratio=bt_size_ratio_pct / 100.0,
+                        bo_pct=bt_bo_pct / 100.0, min_move_pct=bt_move_pct,
+                        min_legouts=bt_min_legouts, gap_up_pct=bt_gap_up_pct / 100.0,
+                        buffer_pct=bt_touch_buf_pct / 100.0, allow_pause=bt_allow_pause,
+                        age_choice=bt_age_choice, age_mode=bt_age_mode,
+                        rsi_enabled=bt_rsi_enabled, rsi_condition=bt_rsi_cond,
+                        rsi_tf_choice=bt_rsi_tf, rsi_period=int(bt_rsi_period),
+                        risk_per_trade=bt_risk, exit_strategy_choice=bt_exit_strategy,
+                        custom_rr=bt_custom_rr, zone_width_thr_pct=bt_zone_thr,
+                        sl_buffer_pct=bt_sl_buf_pct / 100.0,
+                        include_shorts=bt_include_shorts,
+                        use_intraday_drilldown=bt_intraday_drill,
+                        no_overlapping_trades=bt_no_overlap,
+                        exclude_special_sessions=bt_exclude_special,
+                        entry_before_1230=bt_before_1230,
+                        eod_square_off_str=bt_eod_sq, latest_eod_entry_str=bt_eod_cut,
+                        deduct_charges=bt_deduct_charges, slippage_pct=bt_slippage
                     )
                     return sym, called, trades, None
                 except Exception as e:
@@ -4511,7 +4271,7 @@ with tab_bt:
                     status.text(f"Backtest ({bt_tf}): {n}/{total} stocks • {len(bt_state['trades'])} trades • {bt_state['api']} API downloads • {time.time() - t0:.0f}s")
 
             run_pool(eligible, bt_work, bt_progress)
-            msg = (f"Backtest complete in {time.time() - t0:.0f}s: {len(bt_state['trades'])} trades "
+            msg = (f"Backtest ({bt_tf}) complete in {time.time() - t0:.0f}s: {len(bt_state['trades'])} trades "
                    f"({bt_state['api']} downloaded, {len(eligible) - bt_state['api']} from cache).")
             if LIMITER.auth_errors:
                 st.error(f"DhanHQ returned {LIMITER.auth_errors} authentication error(s) (HTTP 401/403). Your 24h API Key session may have expired—click **🔑 Login with Dhan API Key** in the left sidebar and retry.")
@@ -4522,6 +4282,9 @@ with tab_bt:
                 st.warning(f"{len(bt_state['errs'])} stocks errored, e.g. {bt_state['errs'][0]}")
             st.session_state.bt_results = pd.DataFrame(bt_state["trades"])
 
+    # ---------------------------------------------------------
+    # STEP 4: RESULTS SUMMARY, AGE BREAKDOWN & TRADE LEDGER
+    # ---------------------------------------------------------
     if not st.session_state.bt_results.empty:
         df_bt = st.session_state.bt_results
 
@@ -4549,9 +4312,9 @@ with tab_bt:
             cap_parts.append(f"Skipped / Breakeven / Unverified: **{other_trades}** (not counted as Open)")
         st.caption(" • ".join(cap_parts))
 
-        def _summary_breakdown(df_in, col_name, title):
+        def _bt_breakdown(df_in, col_name, title):
             rows = []
-            for grp_val, g in df_in.groupby(col_name):
+            for grp_val, g in df_in.groupby(col_name, sort=False):
                 w = int(g["Status"].str.startswith("Successful").sum())
                 lo = int(g["Status"].str.startswith("Unsuccessful").sum())
                 op = int(g["Status"].str.startswith("Open").sum())
@@ -4560,73 +4323,67 @@ with tab_bt:
                     col_name: grp_val, "Trades": len(g), "Successful": w, "Unsuccessful": lo,
                     "Still Open": op, "Skipped/Other": sk,
                     "Win rate % (closed)": round(100.0 * w / (w + lo), 1) if (w + lo) else 0.0,
-                    "Gross P&L (₹)": round(float(g["Gross P&L (₹)"].sum()), 2) if "Gross P&L (₹)" in g.columns else round(float(g["Net P&L (₹)"].sum()), 2),
-                    "Charges (₹)": round(float(g["Charges (₹)"].sum()), 2) if "Charges (₹)" in g.columns else 0.0,
+                    "Gross P&L (₹)": round(float(g["Gross P&L (₹)"].sum()), 2),
+                    "Charges (₹)": round(float(g["Charges (₹)"].sum()), 2),
                     "Net P&L (₹)": round(float(g["Net P&L (₹)"].sum()), 2)
                 })
             st.markdown(f"#### {title}")
             st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
         if "Side" in df_bt.columns and df_bt["Side"].nunique() > 1:
-            _summary_breakdown(df_bt, "Side", "Long vs Short")
+            _bt_breakdown(df_bt, "Side", "Long vs Short")
 
-        if "Timeframe" in df_bt.columns and df_bt["Timeframe"].nunique() > 1:
-            _summary_breakdown(df_bt, "Timeframe", "Timeframe Breakdown (75m vs 125m)")
-
-        if "HTF Proximity" in df_bt.columns:
-            df_prox_grp = df_bt.assign(
-                Proximity=np.where(df_bt["HTF Proximity"] == "Inside HTF Zone", "Inside HTF Zone", "Beyond HTF Proximal")
+        if "_age_days" in df_bt.columns:
+            _age_bins = pd.cut(
+                df_bt["_age_days"],
+                bins=[-1, 30, 91, 182, 365, 100000],
+                labels=["≤ 1 Month", "1–3 Months", "3–6 Months", "6–12 Months", "> 1 Year"]
             )
-            if df_prox_grp["Proximity"].nunique() > 1:
-                _summary_breakdown(df_prox_grp, "Proximity", "HTF Proximity Breakdown (Inside vs Beyond HTF Proximal)")
+            df_age_grp = df_bt.assign(**{"DZ Age Bucket": _age_bins.astype(str)})
+            if df_age_grp["DZ Age Bucket"].nunique() > 1:
+                _bt_breakdown(df_age_grp, "DZ Age Bucket", "Performance by Demand Zone Age at Entry")
 
         n_unv = int(df_bt["Status"].str.startswith("Unverified").sum())
         if n_unv:
-            st.warning(f"{n_unv} trade(s) could not be verified on 5-minute data (the zone looked touched on the coarser "
-                       f"bars but no 5m touch exists, usually a gap in the 5m data). They are shown with zero P&L. "
-                       f"Clear the 5m cache for that stock and re-run to retry the download.")
-
-        if "Fill Source" in df_bt.columns:
-            n_fb = int(df_bt["Fill Source"].str.contains("no 5m data").sum())
-            if n_fb:
-                st.warning(
-                    f"{n_fb} of {total_trades} trades had no 5-minute data, so entry/exit times and results come "
-                    f"from the coarser {bt_tf} bars and are only approximate. This usually means the 5-minute "
-                    f"download failed (rate limit or API error). Run the backtest again to retry; completed "
-                    f"downloads are cached.")
+            st.warning(f"{n_unv} trade(s) could not be verified on 5-minute data (shown with ₹0 P&L).")
 
         st.markdown("### 📜 Backtest Trade Ledger")
+        display_cols = [c for c in df_bt.columns if not c.startswith("_")]
+        df_bt_disp = df_bt[display_cols]
+
         bt_cfg = {
             "Entry (Proximal)": st.column_config.NumberColumn("Entry (₹)", format="%.2f"),
             "Distal": st.column_config.NumberColumn("Distal (₹)", format="%.2f"),
             "Stop Loss": st.column_config.NumberColumn("SL (₹)", format="%.2f"),
             "Target": st.column_config.NumberColumn("Target (₹)", format="%.2f"),
             "Zone Width %": st.column_config.NumberColumn("Zone Width (%)", format="%.2f"),
-            "HTF Proximal": st.column_config.NumberColumn("HTF Prox (₹)", format="%.2f"),
-            "HTF Distal": st.column_config.NumberColumn("HTF Dist (₹)", format="%.2f"),
-            "Offset vs HTF Prox %": st.column_config.NumberColumn("Offset vs HTF (%)", format="%.2f"),
             "Exit Price": st.column_config.NumberColumn("Exit (₹)", format="%.2f"),
             "Gross P&L (₹)": st.column_config.NumberColumn("Gross P&L (₹)", format="%.2f"),
             "Charges (₹)": st.column_config.NumberColumn("Charges (₹)", format="%.2f"),
             "Net P&L (₹)": st.column_config.NumberColumn("Net P&L (₹)", format="%.2f"),
         }
-        if len(df_bt) <= MAX_STYLED_ROWS:
+        for c_nm in display_cols:
+            if c_nm.startswith("RSI("):
+                bt_cfg[c_nm] = st.column_config.NumberColumn(c_nm, format="%.2f")
+
+        if len(df_bt_disp) <= MAX_STYLED_ROWS:
             _style_fn = (
                 lambda v: "color: #10b981; font-weight: bold;" if "Successful" in str(v) and "Unsuccessful" not in str(v)
                 else ("color: #ef4444; font-weight: bold;" if "Unsuccessful" in str(v) else "")
             )
-            styler = df_bt.style
+            styler = df_bt_disp.style
             shown = styler.map(_style_fn, subset=["Status"]) if hasattr(styler, "map") else styler.applymap(_style_fn, subset=["Status"])
         else:
-            shown = df_bt
+            shown = df_bt_disp
             st.caption(f"Row colouring disabled for large ledgers (> {MAX_STYLED_ROWS} rows) to keep the page fast.")
+
         st.dataframe(shown, column_config=bt_cfg, use_container_width=True, height=460, hide_index=True)
 
-        safe_tf_slug = bt_tf.split("(")[0].strip().replace(" ", "_").replace("+", "").replace("/", "_").replace("__", "_")
         st.download_button(
             "📥 Download Backtest Ledger CSV",
-            data=df_bt.to_csv(index=False).encode('utf-8'),
-            file_name=f"Dhan_DZ_Backtest_{safe_tf_slug}_{selected_universe.split()[0]}_{datetime.now().strftime('%Y-%m-%d')}.csv",
-            mime="text/csv", use_container_width=True)
+            data=df_bt_disp.to_csv(index=False).encode('utf-8'),
+            file_name=f"Dhan_DZ_Backtest_{_tf_slug}_{selected_universe.split()[0]}_{datetime.now().strftime('%Y-%m-%d')}.csv",
+            mime="text/csv", use_container_width=True, key="dl_bt_csv"
+        )
     else:
-        st.info("Configure your Stock Universe in the sidebar and your strategy, RR, and HTF–LTF proximity rules above, then click **'🔬 Run Chronological Backtest'**.")
+        st.info("Set your desired **Demand Zone settings**, **Age at Entry**, and optional **RSI filter** above, then click **'🔬 Run Demand Zone Backtest'**.")
