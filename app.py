@@ -2725,6 +2725,11 @@ if "_creds_loaded" not in st.session_state:
     st.session_state["dhan_creds_source"] = _init["source"]
     st.session_state["_creds_loaded"] = True
 
+# Apply any deferred widget updates BEFORE widgets are instantiated (avoids StreamlitWidgetAlreadyInstantiatedError)
+_pending_cid = st.session_state.pop("_pending_client_id", None)
+if _pending_cid:
+    st.session_state["dhan_client_id_inp"] = _pending_cid
+
 # Auto-capture ?tokenId=... callback if Dhan OAuth redirected back to this Streamlit app URL
 try:
     _qp_token_id = st.query_params.get("tokenId")
@@ -2810,14 +2815,15 @@ if st.session_state.get("_dhan_login_url"):
     if st.sidebar.button("⚡ Complete API Key Login", type="primary", use_container_width=True):
         _ex, _ex_err = dhan_consume_consent(_manual_tid, dhan_api_key, dhan_api_secret)
         if _ex:
+            _resolved_cid = _ex.get("client_id") or dhan_client_id
             st.session_state["dhan_session_token"] = _ex["session_token"]
-            if _ex.get("client_id"):
-                st.session_state["dhan_client_id_inp"] = _ex["client_id"]
+            if _resolved_cid and _resolved_cid != dhan_client_id:
+                st.session_state["_pending_client_id"] = _resolved_cid
             st.session_state["dhan_token_expiry"] = _ex.get("expiry", "")
             st.session_state.pop("_dhan_login_url", None)
             try:
                 save_api_key_state(
-                    st.session_state["dhan_client_id_inp"], dhan_api_key, dhan_api_secret,
+                    _resolved_cid, dhan_api_key, dhan_api_secret,
                     _ex["session_token"], _ex.get("expiry", "")
                 )
             except Exception:
