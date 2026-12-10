@@ -1,3 +1,6 @@
+
+
+
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -1980,6 +1983,12 @@ def detect_live_htf_demand_zones(df_d, symbol, cmp, tf_kind="weekly",
 # 4. DEMAND ZONE BACKTESTER (125m, Daily, Weekly, Monthly + Custom DZ Settings + Entry Age + RSI)
 # -------------------------------------------------------------
 RSI_CONDITION_OPTIONS = ["> 70", "> 60", "> 50", "> 40", "< 50", "< 40", "< 30"]
+SHORT_RSI_CONDITION_OPTIONS = ["< 30", "< 40", "< 50", "< 60", "> 50", "> 60", "> 70"]
+BT_TRADE_DIRECTIONS = [
+    "Long Only (Demand Zones)",
+    "Short Only (Supply Zones)",
+    "Both Long & Short (DZ & SZ)",
+]
 BT_TIMEFRAMES = ["125-Min (125m)", "Daily (1D)", "Weekly (1W)", "Monthly (1M)"]
 BT_TF_DEFAULTS = {
     "125-Min (125m)": {
@@ -2284,15 +2293,20 @@ def extract_backtest_zones(df, min_price=60.0, max_bases=2,
 
 def backtest_dz_symbol(symbol, sid, access_token, timeframe,
                        entry_start_dt, entry_end_dt,
-                       # Step 1: Desired DZ settings
+                       # Step 1: Desired DZ / SZ settings
                        min_price=60.0, lookback_val=3, max_bases=2,
                        base_ratio_max=0.40, legin_ratio_min=0.65, legout_ratio_min=0.65,
                        legin_size_ratio=0.50, bo_pct=0.01, min_move_pct=7.0, min_legouts=1,
                        gap_up_pct=0.015, buffer_pct=0.0025, allow_pause=True,
-                       # Step 2: Age at Entry & RSI Filter
+                       # Step 2A: Trade Direction & Long (Demand Zone) Filters
+                       trade_direction="Long Only (Demand Zones)",
                        age_choice="All Ages", age_mode="Up to selected age (≤ X mo)",
                        rsi_enabled=False, rsi_condition="> 60",
                        rsi_tf_choice="Same as Backtest TF", rsi_period=14,
+                       # Step 2B: Dedicated Short (Supply Zone) Filters
+                       short_age_choice="Same as Long", short_age_mode="Up to selected age (≤ X mo)",
+                       short_rsi_enabled=False, short_rsi_condition="< 40",
+                       short_rsi_tf_choice="Same as Backtest TF", short_rsi_period=14,
                        # Step 3: Risk, Exit & Execution Rules
                        risk_per_trade=5000, exit_strategy_choice="1:2 Target",
                        custom_rr=3.0, zone_width_thr_pct=2.0, sl_buffer_pct=0.01,
@@ -2300,8 +2314,8 @@ def backtest_dz_symbol(symbol, sid, access_token, timeframe,
                        no_overlapping_trades=True, exclude_special_sessions=True,
                        entry_before_1230=False, eod_square_off_str="15:15",
                        latest_eod_entry_str="14:45", deduct_charges=True, slippage_pct=0.0):
-    """Clean chronological Demand Zone backtester for 125m, Daily, Weekly, and Monthly timeframes
-    with user-defined DZ anatomy, DZ Age at Entry filter, and toggleable Wilder RSI filter."""
+    """Chronological Demand & Supply Zone backtester for 125m, Daily, Weekly, and Monthly timeframes
+    with user-defined zone anatomy, entry-time Zone Age filters, and independent Long & Short Wilder RSI filters."""
     any_api_call = False
     now_dt = get_ist_now()
 
@@ -2309,6 +2323,28 @@ def backtest_dz_symbol(symbol, sid, access_token, timeframe,
     is_daily = (timeframe == "Daily (1D)")
     is_weekly = (timeframe == "Weekly (1W)")
     is_monthly = (timeframe == "Monthly (1M)")
+
+    # Resolve active trade sides
+    if trade_direction == "Short Only (Supply Zones)":
+        sides = ["short"]
+    elif trade_direction == "Both Long & Short (DZ & SZ)" or include_shorts:
+        sides = ["long", "short"]
+    else:
+        sides = ["long"]
+    has_long = "long" in sides
+    has_short = "short" in sides
+
+    eff_long_rsi_tf = timeframe if rsi_tf_choice == "Same as Backtest TF" else rsi_tf_choice
+    eff_short_rsi_tf = timeframe if short_rsi_tf_choice == "Same as Backtest TF" else short_rsi_tf_choice
+    long_rsi_p = max(2, int(rsi_period))
+    short_rsi_p = max(2, int(short_rsi_period))
+
+    # Determine extra daily history needed if any active side requests higher-TF RSI
+    active_rsi_tfs = []
+    if has_long:
+        active_rsi_tfs.append((rsi_enabled, eff_long_rsi_tf, rsi_tf_choice))
+    if has_short:
+        active_rsi_tfs.append((short_rsi_enabled, eff_short_rsi_tf, short_rsi_tf_choice))
 
     # 1. Fetch primary price series (and build zone-formation DataFrame `df_zone` + execution DataFrame `df_exec`)
     df_d = None
@@ -2321,17 +2357,23 @@ def backtest_dz_symbol(symbol, sid, access_token, timeframe,
         df_exec = df_zone
         exec_is_intra = True
         zone_date_fmt = "%Y-%m-%d %H:%M"
-        # Fetch daily bars only if cross-timeframe Daily/Weekly/Monthly RSI is enabled
-        if rsi_enabled and rsi_tf_choice != "Same as Backtest TF":
-            rsi_extra_days = 1200 if rsi_tf_choice == "Monthly (1M)" else (450 if rsi_tf_choice == "Weekly (1W)" else 150)
+
+        # Fetch daily bars if either Long or Short RSI uses Daily/Weekly/Monthly
+        rsi_extra_days = 0
+        for en, etf, raw_tf in active_rsi_tfs:
+            if en and raw_tf != "Same as Backtest TF":
+                need_d = 1200 if etf == "Monthly (1M)" else (450 if etf == "Weekly (1W)" else 150)
+                rsi_extra_days = max(rsi_extra_days, need_d)
+        if rsi_extra_days > 0:
             df_d, called_d = fetch_dhan_daily_incremental(
                 sid, access_token, entry_start_dt - timedelta(days=rsi_extra_days), now_dt
             )
             any_api_call = any_api_call or bool(called_d)
     else:
         min_years = int(lookback_val)
-        if rsi_enabled and (rsi_tf_choice == "Monthly (1M)" or (rsi_tf_choice == "Same as Backtest TF" and is_monthly)):
-            min_years = max(min_years, 3)
+        for en, etf, _ in active_rsi_tfs:
+            if en and etf == "Monthly (1M)":
+                min_years = max(min_years, 3)
         hist_start = max(datetime(1995, 1, 1), entry_start_dt - timedelta(days=int(min_years * 365 + 45)))
         df_d, called_d = fetch_dhan_daily_incremental(sid, access_token, hist_start, now_dt)
         any_api_call = any_api_call or bool(called_d)
@@ -2353,7 +2395,7 @@ def backtest_dz_symbol(symbol, sid, access_token, timeframe,
         if df_zone is None or len(df_zone) < 4:
             return [], any_api_call
 
-    # 2. Extract Demand Zones (and optional Supply Zones) using user's exact DZ settings
+    # 2. Extract Demand Zones (long) and/or Supply Zones (short) using user's exact settings
     zone_special_dates = (
         get_special_session_dates(df_zone, check_start_time=is_125m)
         if (exclude_special_sessions and (is_125m or is_daily)) else set()
@@ -2364,7 +2406,7 @@ def backtest_dz_symbol(symbol, sid, access_token, timeframe,
     )
 
     all_patterns = []
-    for sd in (["long", "short"] if include_shorts else ["long"]):
+    for sd in sides:
         all_patterns.extend(extract_backtest_zones(
             df_zone, min_price=min_price, max_bases=max_bases,
             base_ratio_max=base_ratio_max, legin_ratio_min=legin_ratio_min,
@@ -2376,32 +2418,45 @@ def backtest_dz_symbol(symbol, sid, access_token, timeframe,
     if not all_patterns:
         return [], any_api_call
 
-    # 3. Precompute Wilder RSI series (zero look-ahead) on requested RSI timeframe
-    eff_rsi_tf = timeframe if rsi_tf_choice == "Same as Backtest TF" else rsi_tf_choice
-    rsi_index = None
-    rsi_vals = None
-    rsi_match_by_date = True
-    if rsi_enabled or is_125m or df_d is not None:
-        if eff_rsi_tf == "125-Min (125m)":
-            rsi_vals = compute_wilder_rsi(df_zone['Close'].to_numpy(dtype=float), period=rsi_period)
-            rsi_index = df_zone.index
-            rsi_match_by_date = False
-        elif eff_rsi_tf == "Daily (1D)" and df_d is not None and not df_d.empty:
-            rsi_vals = compute_wilder_rsi(df_d['Close'].to_numpy(dtype=float), period=rsi_period)
-            rsi_index = df_d.index.date
-            rsi_match_by_date = True
-        elif eff_rsi_tf == "Weekly (1W)" and df_d is not None and not df_d.empty:
-            df_rw, _ = build_weekly_bars(df_d)
-            if df_rw is not None and len(df_rw) > rsi_period:
-                rsi_vals = compute_wilder_rsi(df_rw['Close'].to_numpy(dtype=float), period=rsi_period)
-                rsi_index = df_rw.index.date
-                rsi_match_by_date = True
-        elif eff_rsi_tf == "Monthly (1M)" and df_d is not None and not df_d.empty:
-            df_rm, _ = build_monthly_bars(df_d)
-            if df_rm is not None and len(df_rm) > rsi_period:
-                rsi_vals = compute_wilder_rsi(df_rm['Close'].to_numpy(dtype=float), period=rsi_period)
-                rsi_index = df_rm.index.date
-                rsi_match_by_date = True
+    # 3. Precompute Wilder RSI series (zero look-ahead) for each unique (RSI TF, Period) needed
+    _rsi_cache = {}
+    _df_rw_cached = None
+    _df_rm_cached = None
+
+    def _get_rsi_bundle(eff_tf, period_val):
+        nonlocal _df_rw_cached, _df_rm_cached
+        k = (eff_tf, period_val)
+        if k in _rsi_cache:
+            return _rsi_cache[k]
+        r_idx, r_vals, by_date = None, None, True
+        if eff_tf == "125-Min (125m)" and is_125m:
+            r_vals = compute_wilder_rsi(df_zone['Close'].to_numpy(dtype=float), period=period_val)
+            r_idx = df_zone.index
+            by_date = False
+        elif eff_tf == "Daily (1D)" and df_d is not None and not df_d.empty:
+            r_vals = compute_wilder_rsi(df_d['Close'].to_numpy(dtype=float), period=period_val)
+            r_idx = df_d.index.date
+            by_date = True
+        elif eff_tf == "Weekly (1W)" and df_d is not None and not df_d.empty:
+            if _df_rw_cached is None:
+                _df_rw_cached, _ = build_weekly_bars(df_d)
+            if _df_rw_cached is not None and len(_df_rw_cached) > period_val:
+                r_vals = compute_wilder_rsi(_df_rw_cached['Close'].to_numpy(dtype=float), period=period_val)
+                r_idx = _df_rw_cached.index.date
+                by_date = True
+        elif eff_tf == "Monthly (1M)" and df_d is not None and not df_d.empty:
+            if _df_rm_cached is None:
+                _df_rm_cached, _ = build_monthly_bars(df_d)
+            if _df_rm_cached is not None and len(_df_rm_cached) > period_val:
+                r_vals = compute_wilder_rsi(_df_rm_cached['Close'].to_numpy(dtype=float), period=period_val)
+                r_idx = _df_rm_cached.index.date
+                by_date = True
+        _rsi_cache[k] = (r_idx, r_vals, by_date)
+        return _rsi_cache[k]
+
+    long_rsi_spec = (eff_long_rsi_tf, long_rsi_p)
+    short_rsi_spec = (eff_short_rsi_tf, short_rsi_p)
+    split_rsi_specs = (has_long and has_short and (long_rsi_spec != short_rsi_spec))
 
     # 4. Prepare execution & formation arrays (mirrored-space for clean Long/Short support)
     z_l = df_zone['Low'].to_numpy(dtype=float)
@@ -2501,14 +2556,26 @@ def backtest_dz_symbol(symbol, sid, access_token, timeframe,
         if not (entry_start_dt.date() <= trigger_date_only <= entry_end_dt.date()):
             continue
 
-        # --- Check 1: Age of Demand Zone at Time of Entry ---
+        # --- Check 1: Age of Zone at Time of Entry (side-specific for Short if configured) ---
         age_at_entry_days = max(0, (trigger_date_only - p["base_end_ts"].date()).days)
-        if not matches_zone_age(age_at_entry_days, age_choice, age_mode):
+        if is_short and short_age_choice != "Same as Long":
+            eff_age_c, eff_age_m = short_age_choice, short_age_mode
+        else:
+            eff_age_c, eff_age_m = age_choice, age_mode
+        if not matches_zone_age(age_at_entry_days, eff_age_c, eff_age_m):
             continue
 
-        # --- Check 2: RSI Filter at Time of Entry (Zero Look-Ahead) ---
-        rsi_val = _lookup_prior_rsi(rsi_index, rsi_vals, trigger_bar_ts, match_by_date=rsi_match_by_date)
-        if rsi_enabled and not matches_rsi_condition(rsi_val, rsi_condition):
+        # --- Check 2: Dedicated Long / Short RSI Filter at Time of Entry (Zero Look-Ahead) ---
+        if is_short:
+            side_rsi_tf, side_rsi_p = short_rsi_spec
+            side_rsi_en, side_rsi_cond = short_rsi_enabled, short_rsi_condition
+        else:
+            side_rsi_tf, side_rsi_p = long_rsi_spec
+            side_rsi_en, side_rsi_cond = rsi_enabled, rsi_condition
+
+        r_idx, r_vals, r_by_date = _get_rsi_bundle(side_rsi_tf, side_rsi_p)
+        rsi_val = _lookup_prior_rsi(r_idx, r_vals, trigger_bar_ts, match_by_date=r_by_date)
+        if side_rsi_en and not matches_rsi_condition(rsi_val, side_rsi_cond):
             continue
 
         # --- Execution: Optional 5m/1m Intraday Drilldown or Direct Bar Replay ---
@@ -2765,15 +2832,25 @@ def backtest_dz_symbol(symbol, sid, access_token, timeframe,
         net_pnl = round(gross_pnl - charges, 2)
 
         entry_fmt = "%Y-%m-%d %H:%M" if (use_5m_trade or exec_is_intra) else "%Y-%m-%d"
-        trades_found.append({
+        rsi_rounded = round(rsi_val, 2) if not np.isnan(rsi_val) else np.nan
+        rsi_ref_lbl = f"RSI({side_rsi_p}) [{side_rsi_tf.split()[0]}]"
+
+        row = {
             "Symbol": f"NSE:{symbol}",
             "Side": "Short" if is_short else "Long",
             "Timeframe": timeframe,
             "Base Date": p["base_date"],
-            "DZ Age at Entry": format_zone_age(age_at_entry_days),
+            "Zone Age at Entry": format_zone_age(age_at_entry_days),
             "_age_days": age_at_entry_days,
             "Entry Timestamp": exact_entry_ts.strftime(entry_fmt),
-            f"RSI({rsi_period}) [{eff_rsi_tf.split()[0]}]": round(rsi_val, 2) if not np.isnan(rsi_val) else np.nan,
+        }
+        if split_rsi_specs:
+            row["RSI at Entry"] = rsi_rounded
+            row["RSI Ref"] = rsi_ref_lbl
+        else:
+            row[rsi_ref_lbl] = rsi_rounded
+
+        row.update({
             "Entry (Proximal)": proximal_r,
             "Distal": distal_r,
             "Stop Loss": sl_r,
@@ -2789,6 +2866,7 @@ def backtest_dz_symbol(symbol, sid, access_token, timeframe,
             "Net P&L (₹)": net_pnl,
             "Fill Source": fill_src
         })
+        trades_found.append(row)
 
     return trades_found, any_api_call
 
@@ -4067,68 +4145,168 @@ with tab_bt:
         bt_allow_pause = st.selectbox("Allow 1 Pause Base Candle", [True, False], index=0, key=f"bt_pause_{_tf_slug}")
 
     # ---------------------------------------------------------
-    # STEP 2: AGE OF DZ AT ENTRY & RSI FILTER
+    # STEP 2: TRADE DIRECTION, ZONE AGE AT ENTRY & LONG / SHORT RSI FILTERS
     # ---------------------------------------------------------
     st.markdown("---")
-    st.markdown("#### 2️⃣ Demand Zone Age at Time of Entry & RSI Filter")
-    f_c1, f_c2, f_c3, f_c4 = st.columns([1.25, 1.25, 1.25, 1.25])
-    with f_c1:
-        bt_age_choice = st.selectbox(
-            "Age of DZ at Time of Entry",
-            DZ_AGE_OPTIONS,
+    st.markdown("#### 2️⃣ Trade Direction, Zone Age at Entry & Dedicated Long / Short RSI Filters")
+
+    dir_c1, dir_c2 = st.columns([1.5, 1.5])
+    with dir_c1:
+        bt_trade_dir = st.radio(
+            "Trade Direction",
+            BT_TRADE_DIRECTIONS,
             index=0,
-            key="bt_entry_age_choice",
-            help="Measured strictly on the entry date: (Entry Date − Base End Date)."
+            horizontal=True,
+            key="bt_trade_dir",
+            help="Run Long Only (Demand Zones), Short Only (Supply Zones), or Both Long & Short with independent RSI & Age filters."
         )
-        if bt_age_choice not in ("All Ages", "More than 1 Year Old"):
-            bt_age_mode = st.selectbox(
-                "Age Match Mode",
-                DZ_AGE_MODES,
-                index=0,
-                key="bt_entry_age_mode",
-                help="Choose whether e.g. '3 Months Old' means ≤ 3 mo, exact 2–3 mo bucket, or ≥ 3 mo."
+    with dir_c2:
+        exec_chk1, exec_chk2, exec_chk3 = st.columns(3)
+        with exec_chk1:
+            bt_no_overlap = st.checkbox("No overlapping trades", value=True, key="bt_no_overlap")
+        with exec_chk2:
+            bt_exclude_special = st.checkbox("Skip weekend/Muhurat", value=True, key="bt_no_muhurat")
+        with exec_chk3:
+            bt_intraday_drill = st.checkbox(
+                "5m/1m precision fills",
+                value=_tf_def["default_intraday_drill"],
+                key=f"bt_drill_{_tf_slug}",
+                help="Recommended ON for 125m; keep OFF for fast multi-year Weekly/Monthly backtests from Daily cache."
             )
-        else:
-            bt_age_mode = DZ_AGE_MODES[0]
-    with f_c2:
-        bt_rsi_enabled = st.toggle(
-            "Enable RSI Filter",
-            value=False,
-            key="bt_rsi_toggle",
-            help="Turn ON to filter entries by Wilder RSI on the last completed bar strictly before entry (zero look-ahead). Turn OFF to ignore RSI."
-        )
-        bt_rsi_cond = st.selectbox(
-            "RSI Threshold",
-            RSI_CONDITION_OPTIONS,
-            index=1,  # default "> 60"
-            disabled=not bt_rsi_enabled,
-            key="bt_rsi_cond"
-        )
-    with f_c3:
-        bt_rsi_tf = st.selectbox(
-            "RSI Timeframe",
-            ["Same as Backtest TF", "Daily (1D)", "Weekly (1W)", "Monthly (1M)"],
-            index=0,
-            disabled=not bt_rsi_enabled,
-            key="bt_rsi_tf",
-            help="Evaluate Wilder RSI on the backtest timeframe itself or on a higher timeframe (e.g., Monthly RSI > 60)."
-        )
-        bt_rsi_period = st.number_input(
-            "RSI Period",
-            min_value=2, max_value=50, value=14, step=1,
-            disabled=not bt_rsi_enabled,
-            key="bt_rsi_period"
-        )
-    with f_c4:
-        bt_include_shorts = st.checkbox("Also backtest SHORTS (supply zones)", value=False, key="bt_shorts")
-        bt_no_overlap = st.checkbox("Prevent overlapping trades on same stock", value=True, key="bt_no_overlap")
-        bt_exclude_special = st.checkbox("Exclude weekend / Muhurat sessions", value=True, key="bt_no_muhurat")
-        bt_intraday_drill = st.checkbox(
-            "Use 5m/1m intraday precision fills",
-            value=_tf_def["default_intraday_drill"],
-            key=f"bt_drill_{_tf_slug}",
-            help="Recommended ON for 125m; keep OFF for fast multi-year Weekly/Monthly backtests from Daily cache."
-        )
+
+    long_active = bt_trade_dir != "Short Only (Supply Zones)"
+    short_active = bt_trade_dir != "Long Only (Demand Zones)"
+
+    col_long_flt, col_short_flt = st.columns(2)
+
+    # --- LEFT CARD: LONG TRADES (DEMAND ZONES) FILTER ---
+    with col_long_flt:
+        with st.container(border=True):
+            st.markdown("##### 🟢 Long Trades Filter (Demand Zones)")
+            lc1, lc2 = st.columns(2)
+            with lc1:
+                bt_age_choice = st.selectbox(
+                    "Age of DZ at Time of Entry",
+                    DZ_AGE_OPTIONS,
+                    index=0,
+                    disabled=not long_active,
+                    key="bt_entry_age_choice",
+                    help="Measured strictly on the entry date: (Entry Date − Base End Date)."
+                )
+            with lc2:
+                if bt_age_choice not in ("All Ages", "More than 1 Year Old"):
+                    bt_age_mode = st.selectbox(
+                        "Long Age Match Mode",
+                        DZ_AGE_MODES,
+                        index=0,
+                        disabled=not long_active,
+                        key="bt_entry_age_mode",
+                        help="Choose whether e.g. '3 Months Old' means ≤ 3 mo, exact 2–3 mo bucket, or ≥ 3 mo."
+                    )
+                else:
+                    bt_age_mode = DZ_AGE_MODES[0]
+                    st.caption("All zone ages included." if bt_age_choice == "All Ages" else "Includes zones > 365 days old at entry.")
+
+            bt_rsi_enabled = st.toggle(
+                "Enable Long RSI Filter",
+                value=False,
+                disabled=not long_active,
+                key="bt_rsi_toggle",
+                help="Turn ON to filter Long (DZ) entries by Wilder RSI on the last completed bar strictly before entry (zero look-ahead)."
+            )
+            lr1, lr2, lr3 = st.columns([1.0, 1.35, 0.85])
+            with lr1:
+                bt_rsi_cond = st.selectbox(
+                    "Long RSI",
+                    RSI_CONDITION_OPTIONS,
+                    index=1,  # default "> 60"
+                    disabled=not (long_active and bt_rsi_enabled),
+                    key="bt_rsi_cond"
+                )
+            with lr2:
+                bt_rsi_tf = st.selectbox(
+                    "Long RSI Timeframe",
+                    ["Same as Backtest TF", "Daily (1D)", "Weekly (1W)", "Monthly (1M)"],
+                    index=0,
+                    disabled=not (long_active and bt_rsi_enabled),
+                    key="bt_rsi_tf"
+                )
+            with lr3:
+                bt_rsi_period = st.number_input(
+                    "Period",
+                    min_value=2, max_value=50, value=14, step=1,
+                    disabled=not (long_active and bt_rsi_enabled),
+                    key="bt_rsi_period"
+                )
+
+    # --- RIGHT CARD: DEDICATED SHORT TRADES (SUPPLY ZONES) FILTER ---
+    with col_short_flt:
+        with st.container(border=True):
+            st.markdown("##### 🔴 Short Trades Filter (Supply Zones)")
+            if not short_active:
+                st.caption("Select **Short Only (Supply Zones)** or **Both Long & Short (DZ & SZ)** above to activate Short trade filtering.")
+
+            sc1, sc2 = st.columns(2)
+            with sc1:
+                short_age_opts = (["Same as Long"] + DZ_AGE_OPTIONS) if long_active else DZ_AGE_OPTIONS
+                bt_short_age_choice = st.selectbox(
+                    "Age of SZ at Time of Entry",
+                    short_age_opts,
+                    index=0,
+                    disabled=not short_active,
+                    key=f"bt_short_age_choice_{'both' if long_active else 'only'}",
+                    help="Dedicated zone age filter for Short Supply Zone entries (or match Long DZ age)."
+                )
+            with sc2:
+                if bt_short_age_choice not in ("Same as Long", "All Ages", "More than 1 Year Old"):
+                    bt_short_age_mode = st.selectbox(
+                        "Short Age Match Mode",
+                        DZ_AGE_MODES,
+                        index=0,
+                        disabled=not short_active,
+                        key="bt_short_age_mode",
+                        help="Choose whether e.g. '3 Months Old' means ≤ 3 mo, exact 2–3 mo bucket, or ≥ 3 mo."
+                    )
+                else:
+                    bt_short_age_mode = DZ_AGE_MODES[0]
+                    if short_active:
+                        _sc_txt = (
+                            "Matches Long DZ age setting." if bt_short_age_choice == "Same as Long"
+                            else ("All zone ages included." if bt_short_age_choice == "All Ages" else "Includes zones > 365 days old at entry.")
+                        )
+                        st.caption(_sc_txt)
+
+            bt_short_rsi_enabled = st.toggle(
+                "Enable Short RSI Filter",
+                value=False,
+                disabled=not short_active,
+                key="bt_short_rsi_toggle",
+                help="Turn ON to filter Short (Supply Zone) entries by Wilder RSI on the last completed bar strictly before entry (zero look-ahead)."
+            )
+            sr1, sr2, sr3 = st.columns([1.0, 1.35, 0.85])
+            with sr1:
+                bt_short_rsi_cond = st.selectbox(
+                    "Short RSI",
+                    SHORT_RSI_CONDITION_OPTIONS,
+                    index=1,  # default "< 40"
+                    disabled=not (short_active and bt_short_rsi_enabled),
+                    key="bt_short_rsi_cond"
+                )
+            with sr2:
+                bt_short_rsi_tf = st.selectbox(
+                    "Short RSI Timeframe",
+                    ["Same as Backtest TF", "Daily (1D)", "Weekly (1W)", "Monthly (1M)"],
+                    index=0,
+                    disabled=not (short_active and bt_short_rsi_enabled),
+                    key="bt_short_rsi_tf"
+                )
+            with sr3:
+                bt_short_rsi_period = st.number_input(
+                    "Period",
+                    min_value=2, max_value=50, value=14, step=1,
+                    disabled=not (short_active and bt_short_rsi_enabled),
+                    key="bt_short_rsi_period"
+                )
 
     # ---------------------------------------------------------
     # STEP 3: ENTRY WINDOW, RISK, EXIT STRATEGY & RUN
@@ -4208,7 +4386,8 @@ with tab_bt:
             entry_start = datetime.combine(s_dt, datetime.min.time())
             entry_end = datetime.combine(e_dt, datetime.max.time())
 
-    run_bt = st.button(f"🔬 Run {bt_tf} Demand Zone Backtest", type="primary", use_container_width=True, key="run_bt_btn")
+    _dir_short_lbl = bt_trade_dir.split("(")[0].strip()
+    run_bt = st.button(f"🔬 Run {bt_tf} Backtest — {_dir_short_lbl}", type="primary", use_container_width=True, key="run_bt_btn")
 
     if run_bt:
         if not dhan_client_id or not dhan_access_token:
@@ -4236,13 +4415,16 @@ with tab_bt:
                         bo_pct=bt_bo_pct / 100.0, min_move_pct=bt_move_pct,
                         min_legouts=bt_min_legouts, gap_up_pct=bt_gap_up_pct / 100.0,
                         buffer_pct=bt_touch_buf_pct / 100.0, allow_pause=bt_allow_pause,
+                        trade_direction=bt_trade_dir,
                         age_choice=bt_age_choice, age_mode=bt_age_mode,
                         rsi_enabled=bt_rsi_enabled, rsi_condition=bt_rsi_cond,
                         rsi_tf_choice=bt_rsi_tf, rsi_period=int(bt_rsi_period),
+                        short_age_choice=bt_short_age_choice, short_age_mode=bt_short_age_mode,
+                        short_rsi_enabled=bt_short_rsi_enabled, short_rsi_condition=bt_short_rsi_cond,
+                        short_rsi_tf_choice=bt_short_rsi_tf, short_rsi_period=int(bt_short_rsi_period),
                         risk_per_trade=bt_risk, exit_strategy_choice=bt_exit_strategy,
                         custom_rr=bt_custom_rr, zone_width_thr_pct=bt_zone_thr,
                         sl_buffer_pct=bt_sl_buf_pct / 100.0,
-                        include_shorts=bt_include_shorts,
                         use_intraday_drilldown=bt_intraday_drill,
                         no_overlapping_trades=bt_no_overlap,
                         exclude_special_sessions=bt_exclude_special,
@@ -4341,7 +4523,7 @@ with tab_bt:
             )
             df_age_grp = df_bt.assign(**{"DZ Age Bucket": _age_bins.astype(str)})
             if df_age_grp["DZ Age Bucket"].nunique() > 1:
-                _bt_breakdown(df_age_grp, "DZ Age Bucket", "Performance by Demand Zone Age at Entry")
+                _bt_breakdown(df_age_grp, "DZ Age Bucket", "Performance by Zone Age at Entry")
 
         n_unv = int(df_bt["Status"].str.startswith("Unverified").sum())
         if n_unv:
@@ -4363,7 +4545,7 @@ with tab_bt:
             "Net P&L (₹)": st.column_config.NumberColumn("Net P&L (₹)", format="%.2f"),
         }
         for c_nm in display_cols:
-            if c_nm.startswith("RSI("):
+            if c_nm.startswith("RSI(") or c_nm == "RSI at Entry":
                 bt_cfg[c_nm] = st.column_config.NumberColumn(c_nm, format="%.2f")
 
         if len(df_bt_disp) <= MAX_STYLED_ROWS:
