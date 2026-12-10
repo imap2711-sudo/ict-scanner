@@ -1,3 +1,4 @@
+
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -1114,6 +1115,7 @@ def extract_all_valid_dz_patterns(df, min_price=60.0, base_ratio_max=0.40,
             "last_legout_idx": curr,
             "legout_end_ts": df.index[curr],
             "first_legout_ts": df.index[i],
+            "base_end_ts": df.index[i - 1],
             "base_date": base_date_str,
             "proximal": float(proximal),
             "distal": float(distal),
@@ -1123,6 +1125,77 @@ def extract_all_valid_dz_patterns(df, min_price=60.0, base_ratio_max=0.40,
         })
 
     return patterns
+
+
+DZ_AGE_OPTIONS = [
+    "All Ages",
+    "1 Month Old",
+    "2 Months Old",
+    "3 Months Old",
+    "4 Months Old",
+    "5 Months Old",
+    "6 Months Old",
+    "7 Months Old",
+    "8 Months Old",
+    "9 Months Old",
+    "10 Months Old",
+    "11 Months Old",
+    "1 Year Old (12 Months)",
+    "More than 1 Year Old",
+]
+DZ_AGE_MONTH_MAP = {
+    "1 Month Old": 1,
+    "2 Months Old": 2,
+    "3 Months Old": 3,
+    "4 Months Old": 4,
+    "5 Months Old": 5,
+    "6 Months Old": 6,
+    "7 Months Old": 7,
+    "8 Months Old": 8,
+    "9 Months Old": 9,
+    "10 Months Old": 10,
+    "11 Months Old": 11,
+    "1 Year Old (12 Months)": 12,
+}
+DZ_AGE_MODES = [
+    "Up to selected age (≤ X mo)",
+    "Exact age bucket ((X-1)–X mo)",
+    "At least selected age (≥ X mo)",
+]
+
+
+def format_zone_age(age_days):
+    """Formats calendar age in days into a compact human-readable label."""
+    d = max(0, int(age_days))
+    if d < 30:
+        return f"{d}d"
+    if d <= 365:
+        return f"{d / 30.4375:.1f} mo"
+    return f"{d / 365.25:.1f} yr"
+
+
+def filter_df_by_zone_age(df, age_choice, age_mode="Up to selected age (≤ X mo)"):
+    """Filters any scanner DataFrame containing `_age_days` by the selected Demand Zone Age option."""
+    if df is None or df.empty or age_choice == "All Ages" or "_age_days" not in df.columns:
+        return df
+    days = pd.to_numeric(df["_age_days"], errors="coerce")
+    if age_choice == "More than 1 Year Old":
+        return df[days > 365].reset_index(drop=True)
+    m = DZ_AGE_MONTH_MAP.get(age_choice)
+    if m is None:
+        return df
+    hi_days = int(round(m * 365.0 / 12.0))
+    lo_days = int(round((m - 1) * 365.0 / 12.0))
+    if age_mode.startswith("Exact age bucket"):
+        if m == 1:
+            mask = (days >= 0) & (days <= hi_days)
+        else:
+            mask = (days > lo_days) & (days <= hi_days)
+    elif age_mode.startswith("At least"):
+        mask = days >= hi_days
+    else:
+        mask = days <= hi_days
+    return df[mask].reset_index(drop=True)
 
 
 def detect_live_demand_zones(df, symbol, cmp, min_price=60.0, base_ratio_max=0.40,
@@ -1143,6 +1216,7 @@ def detect_live_demand_zones(df, symbol, cmp, min_price=60.0, base_ratio_max=0.4
 
     lows = df['Low'].to_numpy(dtype=float)
     closes = df['Close'].to_numpy(dtype=float)
+    today_date = get_ist_now().date()
     surviving = []
 
     for p in patterns:
@@ -1156,10 +1230,13 @@ def detect_live_demand_zones(df, symbol, cmp, min_price=60.0, base_ratio_max=0.4
         if cmp < distal or cmp <= tripwire:
             continue
 
+        age_days = max(0, (today_date - p["base_end_ts"].date()).days)
         surviving.append({
             "Gfinance ticket": f"NSE:{symbol}",
             "CMP": round(cmp, 2),
             "Base date": p["base_date"],
+            "Zone Age": format_zone_age(age_days),
+            "_age_days": age_days,
             "Proximal": round(proximal, 2),
             "Distal": round(distal, 2),
             "Legout candles": p["legout_candles"],
@@ -1168,7 +1245,7 @@ def detect_live_demand_zones(df, symbol, cmp, min_price=60.0, base_ratio_max=0.4
         })
 
     surviving.sort(key=lambda x: x["Required fall %"])
-    return surviving[:2]
+    return surviving
 
 
 def build_monthly_bars(df_d):
@@ -1395,6 +1472,7 @@ def detect_daily_in_monthly_zones(df_d, symbol, cmp, min_price=60.0,
         if best_match is not None:
             _, mz, align_cat, align_label, offset_pct = best_match
             req_fall = ((cmp - d_prox) / cmp) * 100.0
+            age_days = max(0, (get_ist_now().date() - dp["base_end_ts"].date()).days)
             confluences.append({
                 "Gfinance ticket": f"NSE:{symbol}",
                 "CMP": round(cmp, 2),
@@ -1402,6 +1480,8 @@ def detect_daily_in_monthly_zones(df_d, symbol, cmp, min_price=60.0,
                 "_align_cat": align_cat,
                 "Offset vs M-Prox %": round(offset_pct, 2),
                 "Daily Base Date": dp["base_date"],
+                "Zone Age": format_zone_age(age_days),
+                "_age_days": age_days,
                 "Daily Proximal": round(d_prox, 2),
                 "Daily Distal": round(d_dist, 2),
                 "Daily Legout / Move": f"{dp['legout_candles']} / {dp['pct_move']}%",
@@ -1655,6 +1735,7 @@ def detect_ltf_in_weekly_zones(df_25, weekly_zones, symbol, cmp,
             if best_match is not None:
                 _, wz, align_cat, align_label, offset_pct = best_match
                 req_fall = ((cmp - l_prox) / cmp) * 100.0
+                age_days = max(0, (get_ist_now().date() - lp["base_end_ts"].date()).days)
                 tf_hits.append({
                     "Gfinance ticket": f"NSE:{symbol}",
                     "LTF": tf_label,
@@ -1663,6 +1744,8 @@ def detect_ltf_in_weekly_zones(df_25, weekly_zones, symbol, cmp,
                     "_align_cat": align_cat,
                     "Offset vs W-Prox %": round(offset_pct, 2),
                     "LTF Base Date": lp["base_date"],
+                    "Zone Age": format_zone_age(age_days),
+                    "_age_days": age_days,
                     "LTF Proximal": round(l_prox, 2),
                     "LTF Distal": round(l_dist, 2),
                     "LTF Legout / Move": f"{lp['legout_candles']} / {lp['pct_move']}%",
@@ -1678,6 +1761,220 @@ def detect_ltf_in_weekly_zones(df_25, weekly_zones, symbol, cmp,
 
     all_confluences.sort(key=lambda x: x["Required fall %"])
     return all_confluences
+
+
+def _aggregate_calendar_htf(df_d, key_series, current_key):
+    """Aggregates daily OHLCV into completed calendar HTF bars preserving IST timestamps
+    and returns (df_closed_htf, df_running_period_daily)."""
+    if df_d is None or df_d.empty:
+        return None, pd.DataFrame()
+    grouped = df_d.groupby(key_series).agg({
+        "Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"
+    }).dropna(subset=["Open", "Close"])
+    if grouped.empty:
+        return None, pd.DataFrame()
+    last_dates = df_d.index.to_series().groupby(key_series).max()
+    last_key = grouped.index[-1]
+    grouped.index = pd.DatetimeIndex(last_dates.tolist())
+    grouped.index.name = None
+
+    if last_key == current_key:
+        grouped = grouped.iloc[:-1]
+
+    if grouped.empty:
+        return None, df_d
+    df_running = df_d[df_d.index > grouped.index[-1]]
+    return grouped, df_running
+
+
+def build_quarterly_bars(df_d):
+    """Aggregates daily OHLCV into completed calendar Quarterly candles (Q1–Q4, IST-aware)."""
+    if df_d is None or df_d.empty:
+        return None, pd.DataFrame()
+    now_ist = get_ist_now()
+    q_key = df_d.index.year * 10 + ((df_d.index.month - 1) // 3 + 1)
+    curr_q = now_ist.year * 10 + ((now_ist.month - 1) // 3 + 1)
+    return _aggregate_calendar_htf(df_d, q_key, curr_q)
+
+
+def build_half_yearly_bars(df_d):
+    """Aggregates daily OHLCV into completed calendar Half-Yearly candles (H1: Jan–Jun, H2: Jul–Dec, IST-aware)."""
+    if df_d is None or df_d.empty:
+        return None, pd.DataFrame()
+    now_ist = get_ist_now()
+    h_key = df_d.index.year * 10 + ((df_d.index.month - 1) // 6 + 1)
+    curr_h = now_ist.year * 10 + ((now_ist.month - 1) // 6 + 1)
+    return _aggregate_calendar_htf(df_d, h_key, curr_h)
+
+
+def build_yearly_bars(df_d):
+    """Aggregates daily OHLCV into completed calendar Yearly candles (Jan–Dec, IST-aware)."""
+    if df_d is None or df_d.empty:
+        return None, pd.DataFrame()
+    now_ist = get_ist_now()
+    return _aggregate_calendar_htf(df_d, df_d.index.year, now_ist.year)
+
+
+def _format_htf_period_label(ts, tf_kind):
+    if tf_kind == "weekly":
+        return ts.strftime("%Y-%m-%d")
+    if tf_kind == "monthly":
+        return ts.strftime("%Y-%b")
+    if tf_kind == "quarterly":
+        return f"{ts.year}-Q{(ts.month - 1) // 3 + 1}"
+    if tf_kind == "half_yearly":
+        return f"{ts.year}-H{(ts.month - 1) // 6 + 1}"
+    return f"{ts.year}"
+
+
+def detect_live_htf_demand_zones(df_d, symbol, cmp, tf_kind="weekly",
+                                 min_price=60.0, max_bases=2,
+                                 base_ratio_max=0.45, legin_ratio_min=0.55,
+                                 legin_size_ratio=0.40, legout_ratio_min=0.60,
+                                 bo_pct=0.02, min_move_pct=10.0, min_legouts=1,
+                                 buffer_pct=0.0025, allow_pause=True,
+                                 require_untested=True):
+    """Unified live HTF Demand Zone detector for Weekly, Monthly, Quarterly, Half-Yearly, and Yearly charts.
+    Builds completed HTF candles from daily data, validates invalidation & test status across subsequent
+    closed HTF bars + running-period daily candles + live CMP, and returns ALL surviving zones with Age."""
+    if df_d is None or len(df_d) < 15 or pd.isna(cmp) or cmp <= min_price:
+        return []
+
+    builders = {
+        "weekly": build_weekly_bars,
+        "monthly": build_monthly_bars,
+        "quarterly": build_quarterly_bars,
+        "half_yearly": build_half_yearly_bars,
+        "yearly": build_yearly_bars,
+    }
+    builder = builders.get(tf_kind)
+    if builder is None:
+        return []
+
+    df_htf, df_running = builder(df_d)
+    if df_htf is None or len(df_htf) < 4:
+        return []
+
+    o = df_htf['Open'].to_numpy(dtype=float)
+    h = df_htf['High'].to_numpy(dtype=float)
+    l = df_htf['Low'].to_numpy(dtype=float)
+    c = df_htf['Close'].to_numpy(dtype=float)
+    n = len(df_htf)
+
+    rng = h - l
+    rng = np.where(rng == 0, np.nan, rng)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        ratio = np.abs(c - o) / rng
+        is_leg_in = ratio > legin_ratio_min
+        is_base = ratio < base_ratio_max
+        is_lo = (c > o) & (ratio > legout_ratio_min)
+
+    run_lows = df_running['Low'].to_numpy(dtype=float) if (df_running is not None and not df_running.empty) else np.array([], dtype=float)
+    run_closes = df_running['Close'].to_numpy(dtype=float) if (df_running is not None and not df_running.empty) else np.array([], dtype=float)
+
+    today_date = get_ist_now().date()
+    max_b = max(1, min(3, int(max_bases)))
+    min_lo = max(1, int(min_legouts))
+    surviving = []
+
+    for i in range(2, n):
+        if not is_lo[i]:
+            continue
+
+        matched_bc = 0
+        for bc in range(1, max_b + 1):
+            legin_idx = i - bc - 1
+            if legin_idx < 0:
+                break
+            if is_leg_in[legin_idx] and all(is_base[i - k] for k in range(1, bc + 1)):
+                matched_bc = bc
+                break
+        if matched_bc == 0:
+            continue
+
+        legin_idx = i - matched_bc - 1
+        base_start = i - matched_bc
+        base_end = i - 1
+
+        legin_range = rng[legin_idx]
+        first_lo_range = rng[i]
+        if np.isnan(legin_range) or np.isnan(first_lo_range) or legin_range < legin_size_ratio * first_lo_range:
+            continue
+
+        base_high = float(np.max(h[base_start:i]))
+        if c[i] < base_high * (1.0 + bo_pct):
+            continue
+
+        proximal = float(np.max(np.maximum(o[base_start:i], c[base_start:i])))
+        distal = float(np.min(l[base_start:i]))
+        if proximal <= min_price or distal <= min_price or proximal <= distal:
+            continue
+
+        curr = i
+        total_legouts = 1
+        pause_used = False
+        while curr + 1 < n:
+            if is_lo[curr + 1]:
+                curr += 1
+                total_legouts += 1
+            elif allow_pause and not pause_used and is_base[curr + 1] and (curr + 2 < n) and is_lo[curr + 2]:
+                curr += 2
+                total_legouts += 1
+                pause_used = True
+            else:
+                break
+
+        if total_legouts < min_lo:
+            continue
+
+        base_close = c[base_end]
+        pct_move = ((c[curr] - base_close) / base_close) * 100.0
+        if pct_move < min_move_pct:
+            continue
+
+        tripwire = proximal * (1.0 + buffer_pct)
+        post_closes = c[i + 1:] if (i + 1 < n) else np.array([], dtype=float)
+        post_lows = l[i + 1:] if (i + 1 < n) else np.array([], dtype=float)
+
+        # Invalidation check: never closed below Distal after formation
+        if (post_closes.size > 0 and (post_closes < distal).any()) or (run_closes.size > 0 and (run_closes < distal).any()) or cmp < distal:
+            continue
+
+        # Tested check: touched or dipped into Proximal (+buffer) after formation
+        was_tested = (
+            (post_lows.size > 0 and (post_lows <= tripwire).any())
+            or (run_lows.size > 0 and (run_lows <= tripwire).any())
+            or (cmp <= tripwire)
+        )
+        if require_untested and was_tested:
+            continue
+
+        if matched_bc == 1:
+            base_label = _format_htf_period_label(df_htf.index[base_end], tf_kind)
+        else:
+            s_lbl = _format_htf_period_label(df_htf.index[base_start], tf_kind)
+            e_lbl = _format_htf_period_label(df_htf.index[base_end], tf_kind)
+            base_label = f"{s_lbl} to {e_lbl}"
+
+        age_days = max(0, (today_date - df_htf.index[base_end].date()).days)
+        legout_label = f"{total_legouts} (incl. pause)" if pause_used else str(total_legouts)
+
+        surviving.append({
+            "Gfinance ticket": f"NSE:{symbol}",
+            "CMP": round(cmp, 2),
+            "Base date": base_label,
+            "Zone Age": format_zone_age(age_days),
+            "_age_days": age_days,
+            "Proximal": round(proximal, 2),
+            "Distal": round(distal, 2),
+            "Legout candles": legout_label,
+            "Legout % move": f"{round(pct_move, 2)}%",
+            "Status": "Untested" if not was_tested else "Intact (Tapped)",
+            "Required fall %": round(((cmp - proximal) / cmp) * 100.0, 2)
+        })
+
+    surviving.sort(key=lambda x: x["Required fall %"])
+    return surviving
 
 
 # -------------------------------------------------------------
@@ -2974,6 +3271,26 @@ gap_up_min_pct = st.sidebar.number_input("Gap-Up Leg-Out Min Opening %", value=1
 test_buffer_pct = st.sidebar.number_input("Proximal Touch Buffer %", value=0.25, step=0.05)
 allow_pause_candle = st.sidebar.selectbox("Allow 1 Pause Base Candle", [True, False], index=0)
 
+st.sidebar.markdown("---")
+st.sidebar.title("⏳ Demand Zone Age Filter")
+dz_age_filter = st.sidebar.selectbox(
+    "Age of Demand Zone",
+    DZ_AGE_OPTIONS,
+    index=0,
+    key="dz_age_filter",
+    help="Filters Demand Zones across all scanner tabs instantly without re-scanning."
+)
+if dz_age_filter not in ("All Ages", "More than 1 Year Old"):
+    dz_age_mode = st.sidebar.selectbox(
+        "Age Filter Mode",
+        DZ_AGE_MODES,
+        index=0,
+        key="dz_age_mode",
+        help="Choose whether '3 Months Old' means ≤ 3 months, exact 2–3 month bucket, or ≥ 3 months."
+    )
+else:
+    dz_age_mode = DZ_AGE_MODES[0]
+
 
 # -------------------------------------------------------------
 # SHARED SCAN RUNNER
@@ -3035,25 +3352,110 @@ def run_zone_scan(fetch_fn, is_intraday, bo_pct, move_pct, label):
     return st_["hits"]
 
 
+def run_htf_zone_scan(tf_kind, years_lookback, label, max_bases, base_pct,
+                      legin_pct, legin_size_ratio, legout_pct, bo_pct,
+                      move_pct, min_legouts, require_untested):
+    scan_universe = mapped_stocks[:max_stocks]
+    sec_ids = [sid for _, sid in scan_universe]
+    with st.spinner("Fetching live LTP quotes from DhanHQ & filtering by CMP..."):
+        ltp_map = fetch_dhan_ltp_batch(sec_ids, dhan_client_id, dhan_access_token)
+    eligible = eligible_by_price(scan_universe, ltp_map, min_cmp)
+    total = max(1, len(eligible))
+
+    now_dt = get_ist_now()
+    from_dt = max(datetime(1995, 1, 1), now_dt - timedelta(days=int(years_lookback * 365 + 45)))
+
+    kw = dict(
+        tf_kind=tf_kind,
+        min_price=min_cmp,
+        max_bases=max_bases,
+        base_ratio_max=base_pct / 100.0,
+        legin_ratio_min=legin_pct / 100.0,
+        legin_size_ratio=legin_size_ratio,
+        legout_ratio_min=legout_pct / 100.0,
+        bo_pct=bo_pct / 100.0,
+        min_move_pct=move_pct,
+        min_legouts=min_legouts,
+        buffer_pct=test_buffer_pct / 100.0,
+        allow_pause=allow_pause_candle,
+        require_untested=require_untested
+    )
+
+    def work(item):
+        sym, sid = item
+        try:
+            df_d, called = fetch_dhan_daily_incremental(sid, dhan_access_token, from_dt, now_dt)
+            zones = []
+            if df_d is not None and not df_d.empty:
+                live = ltp_map.get(sid)
+                cmp_ = live if live is not None else float(df_d['Close'].iloc[-1])
+                if cmp_ > min_cmp:
+                    zones = detect_live_htf_demand_zones(df_d, sym, cmp_, **kw)
+            return sym, called, zones, None
+        except Exception as e:
+            return sym, False, [], f"{sym}: {e}"
+
+    progress = st.progress(0.0)
+    status = st.empty()
+    st_ = {"api": 0, "hits": [], "errs": []}
+    t0 = time.time()
+    LIMITER.retries = LIMITER.failures = LIMITER.auth_errors = 0
+
+    def on_progress(n, res):
+        sym, called, zones, err = res
+        st_["api"] += 1 if called else 0
+        st_["hits"].extend(zones)
+        if err:
+            st_["errs"].append(err)
+        if n % 5 == 0 or n == total:
+            progress.progress(min(1.0, n / total))
+            status.text(f"{label}: {n}/{total} done • {len(st_['hits'])} zones • {st_['api']} API downloads • {time.time() - t0:.0f}s elapsed")
+
+    run_pool(eligible, work, on_progress)
+    msg = (f"{label} complete in {time.time() - t0:.0f}s: {len(st_['hits'])} zones found "
+           f"({st_['api']} downloaded, {len(eligible) - st_['api']} from cache).")
+    if LIMITER.auth_errors:
+        st.error(f"DhanHQ returned {LIMITER.auth_errors} authentication error(s) (HTTP 401/403). Your 24h API Key session may have expired—click **🔑 Login with Dhan API Key** in the left sidebar and retry.")
+    if LIMITER.retries or LIMITER.failures:
+        msg += f" Rate-limit retries: {LIMITER.retries}, failed requests: {LIMITER.failures} (lower API speed if high)."
+    status.success(msg)
+    if st_["errs"]:
+        st.warning(f"{len(st_['errs'])} stocks errored, e.g. {st_['errs'][0]}")
+    return st_["hits"]
+
+
 # -------------------------------------------------------------
 # 6. MAIN UI
 # -------------------------------------------------------------
 st.title("🎯 NSE Demand Zone Engine (Smart Delta-Cache + Backtester)")
 st.caption(f"Universe: **{selected_universe}** (CMP > ₹{min_cmp:.0f}) • Zero-Redundancy Incremental Cache • Gap-Up (≥{gap_up_min_pct}%) Rule")
 
-for key in ("daily_results", "m125_results", "confluence_results", "weekly_conf_results", "bt_results"):
+for key in (
+    "daily_results", "m125_results",
+    "weekly_results", "monthly_results", "quarterly_results", "half_yearly_results", "yearly_results",
+    "confluence_results", "weekly_conf_results", "bt_results"
+):
     if key not in st.session_state:
         st.session_state[key] = pd.DataFrame()
 
-tab_daily, tab_125m, tab_conf, tab_wconf, tab_bt = st.tabs([
-    "📅 Daily DZ (1D)",
-    "⏱️ 125-Min DZ (125m)",
-    "🏔️ Monthly + Daily Confluence",
-    "🌊 Weekly + 75m/125m Confluence",
-    "🧪 Strategy Backtester"
+(
+    tab_125m, tab_daily,
+    tab_weekly, tab_monthly, tab_quarterly, tab_half_yearly, tab_yearly,
+    tab_conf, tab_wconf, tab_bt
+) = st.tabs([
+    "⏱️ 125m DZ",
+    "📅 Daily DZ",
+    "📆 Weekly DZ",
+    "🗓️ Monthly DZ",
+    "📊 Quarterly DZ",
+    "📈 Half-Yearly DZ",
+    "🏛️ Yearly DZ",
+    "🏔️ M+D Confluence",
+    "🌊 W+75m/125m",
+    "🧪 Backtester"
 ])
 
-view_cols = ["Gfinance ticket", "CMP", "Base date", "Proximal", "Distal",
+view_cols = ["Gfinance ticket", "CMP", "Base date", "Zone Age", "Proximal", "Distal",
              "Legout candles", "Legout % move", "Required fall %"]
 
 SCAN_COLCFG = {
@@ -3064,36 +3466,153 @@ SCAN_COLCFG = {
 }
 
 
-def sheets_tsv(df_show):
-    lines = ["\t".join(view_cols)]
+def _col_letter(idx):
+    return chr(ord("A") + idx)
+
+
+def sheets_tsv(df_show, cols=None):
+    cols = cols or [c for c in view_cols if c in df_show.columns]
+    sym_col = _col_letter(cols.index("Gfinance ticket"))
+    cmp_col = _col_letter(cols.index("CMP"))
+    prox_col = _col_letter(cols.index("Proximal"))
+    lines = ["\t".join(cols)]
     for r_i, r in df_show.iterrows():
         rn = r_i + 2
-        lines.append(f"{r['Gfinance ticket']}\t=GOOGLEFINANCE(A{rn}, \"price\")\t{r['Base date']}\t{r['Proximal']}\t{r['Distal']}\t{r['Legout candles']}\t{r['Legout % move']}\t=(B{rn}-D{rn})/B{rn}")
+        row_vals = []
+        for c in cols:
+            if c == "CMP":
+                row_vals.append(f'=GOOGLEFINANCE({sym_col}{rn}, "price")')
+            elif c == "Required fall %":
+                row_vals.append(f"=({cmp_col}{rn}-{prox_col}{rn})/{cmp_col}{rn}")
+            else:
+                row_vals.append(str(r[c]))
+        lines.append("\t".join(row_vals))
     return "\n".join(lines)
 
 
-def render_scan_results(df_res, zone_label, within_pct, tag, csv_prefix, tsv_name):
-    df_show = df_res.sort_values(by="Required fall %", ascending=True).reset_index(drop=True)
+def render_scan_results(df_res, zone_label, within_pct, tag, csv_prefix, tsv_name, max_per_stock=2):
+    df_filtered = filter_df_by_zone_age(df_res, dz_age_filter, dz_age_mode)
+    if df_filtered is None or df_filtered.empty:
+        st.warning(
+            f"Found **{len(df_res)}** total {tag} zone(s), but **0** match the current sidebar age filter "
+            f"(`{dz_age_filter}` — `{dz_age_mode}`). Change **Age of Demand Zone** in the sidebar to view them."
+        )
+        return
+
+    df_show = df_filtered.sort_values(by="Required fall %", ascending=True)
+    if max_per_stock and max_per_stock > 0:
+        df_show = df_show.groupby("Gfinance ticket", sort=False).head(max_per_stock)
+    df_show = df_show.reset_index(drop=True)
+
+    show_cols = [c for c in (
+        ["Gfinance ticket", "CMP", "Base date", "Zone Age", "Proximal", "Distal",
+         "Legout candles", "Legout % move", "Status", "Required fall %"]
+    ) if c in df_show.columns]
+
     m1, m2, m3 = st.columns(3)
-    m1.markdown(f'<div class="metric-box"><div class="metric-val">{len(df_show)}</div><div class="metric-lbl">{zone_label} Untested Zones</div></div>', unsafe_allow_html=True)
+    m1.markdown(f'<div class="metric-box"><div class="metric-val">{len(df_show)}</div><div class="metric-lbl">{zone_label} Matching Zones</div></div>', unsafe_allow_html=True)
     m2.markdown(f'<div class="metric-box"><div class="metric-val">{df_show.iloc[0]["Gfinance ticket"]}</div><div class="metric-lbl">Closest to Entry</div></div>', unsafe_allow_html=True)
     m3.markdown(f'<div class="metric-box"><div class="metric-val">{len(df_show[df_show["Required fall %"] <= within_pct])}</div><div class="metric-lbl">Within {within_pct:g}% of Entry</div></div>', unsafe_allow_html=True)
 
-    st.markdown(f"### 📋 Untested {tag} Demand Zones")
-    st.dataframe(df_show[view_cols], column_config=SCAN_COLCFG, use_container_width=True, height=450, hide_index=True)
+    if dz_age_filter != "All Ages":
+        _mode_note = "" if dz_age_filter == "More than 1 Year Old" else f" ({dz_age_mode})"
+        st.caption(f"⏳ Age Filter Active: **{dz_age_filter}**{_mode_note} — showing {len(df_show)} of {len(df_res)} scanned zone(s).")
+
+    st.markdown(f"### 📋 {tag} Demand Zones")
+    st.dataframe(df_show[show_cols], column_config=SCAN_COLCFG, use_container_width=True, height=450, hide_index=True)
 
     c_a, c_b = st.columns(2)
     with c_a:
         st.download_button(
             f"📥 Download {zone_label} DZ CSV",
-            data=df_show[view_cols].to_csv(index=False).encode('utf-8'),
+            data=df_show[show_cols].to_csv(index=False).encode('utf-8'),
             file_name=f"{csv_prefix}_{selected_universe.split()[0]}_{datetime.now().strftime('%Y-%m-%d')}.csv",
-            mime="text/csv", use_container_width=True)
+            mime="text/csv", use_container_width=True,
+            key=f"dl_csv_{csv_prefix}")
     with c_b:
         st.download_button(
             f"📋 Download Google Sheets TSV ({zone_label})",
-            data=sheets_tsv(df_show), file_name=tsv_name,
-            mime="text/tab-separated-values", use_container_width=True)
+            data=sheets_tsv(df_show, show_cols), file_name=tsv_name,
+            mime="text/tab-separated-values", use_container_width=True,
+            key=f"dl_tsv_{csv_prefix}")
+
+
+def render_htf_scanner_tab(tf_kind, icon, title_label, state_key, lookback_opts,
+                           default_bases, default_base_pct, default_legin_pct,
+                           legin_size_ratio, default_legout_pct, default_bo_pct,
+                           default_move_pct, within_pct, csv_prefix, tsv_name):
+    st.subheader(f"{icon} {title_label} Demand Zones")
+    st.caption(
+        f"Resamples your incremental Daily cache into completed **{title_label}** candles (excluding the incomplete running period) "
+        f"and checks live price + running-period daily candles for invalidation and touches. "
+        f"Use **⏳ Demand Zone Age Filter** in the sidebar to filter results instantaneously."
+    )
+
+    h1, h2, h3, h4, h5 = st.columns([1.05, 1.0, 1.0, 1.05, 1.35])
+    with h1:
+        htf_years = st.selectbox(
+            f"{title_label} Lookback", lookback_opts, index=0,
+            format_func=lambda x: f"{x} Years", key=f"htf_{tf_kind}_years"
+        )
+    with h2:
+        htf_bo = st.number_input(
+            f"{title_label} Breakout ≥ %", value=float(default_bo_pct), step=0.25, key=f"htf_{tf_kind}_bo"
+        )
+    with h3:
+        htf_move = st.number_input(
+            f"{title_label} Min Move ≥ %", value=float(default_move_pct), step=1.0, key=f"htf_{tf_kind}_move"
+        )
+    with h4:
+        htf_min_lo = st.selectbox(
+            "Min Leg-Out Candles", [1, 2, 3], index=0, key=f"htf_{tf_kind}_minlo"
+        )
+    with h5:
+        st.write("")
+        run_htf = st.button(f"{icon} Scan {title_label} DZ", type="primary", use_container_width=True, key=f"run_{tf_kind}_btn")
+
+    with st.expander(f"⚙️ {title_label} Zone Quality Settings"):
+        q1, q2, q3, q4, q5 = st.columns(5)
+        with q1:
+            base_idx = [1, 2, 3].index(default_bases) if default_bases in (1, 2, 3) else 1
+            htf_max_bases = st.selectbox("Max Base Candles", [1, 2, 3], index=base_idx, key=f"htf_{tf_kind}_bases")
+        with q2:
+            htf_base_pct = st.number_input("Base Body < %", value=float(default_base_pct), step=5.0, key=f"htf_{tf_kind}_bpct")
+        with q3:
+            htf_legin_pct = st.number_input("Leg-In Body > %", value=float(default_legin_pct), step=5.0, key=f"htf_{tf_kind}_lipct")
+        with q4:
+            htf_legout_pct = st.number_input("Leg-Out Body > %", value=float(default_legout_pct), step=5.0, key=f"htf_{tf_kind}_lopct")
+        with q5:
+            htf_untested = st.checkbox(
+                "100% Untested Only", value=True, key=f"htf_{tf_kind}_untested",
+                help="Uncheck to also show intact zones that have been tapped without closing below Distal."
+            )
+
+    if run_htf:
+        if not dhan_client_id or not dhan_access_token:
+            st.error("Please log in using **🔑 Login with Dhan API Key** in the left sidebar first.")
+        else:
+            hits = run_htf_zone_scan(
+                tf_kind=tf_kind,
+                years_lookback=htf_years,
+                label=f"{title_label} scan",
+                max_bases=htf_max_bases,
+                base_pct=htf_base_pct,
+                legin_pct=htf_legin_pct,
+                legin_size_ratio=legin_size_ratio,
+                legout_pct=htf_legout_pct,
+                bo_pct=htf_bo,
+                move_pct=htf_move,
+                min_legouts=htf_min_lo,
+                require_untested=htf_untested
+            )
+            st.session_state[state_key] = pd.DataFrame(hits)
+
+    if not st.session_state[state_key].empty:
+        render_scan_results(
+            st.session_state[state_key], title_label, within_pct, title_label, csv_prefix, tsv_name
+        )
+    else:
+        st.info(f"Select your Stock Universe in the sidebar and click **'{icon} Scan {title_label} DZ'**.")
 
 
 # =============================================================
@@ -3159,6 +3678,54 @@ with tab_125m:
                             "Dhan_125m_DZ", "Dhan_125m_DZ_GoogleSheets.tsv")
     else:
         st.info("Select your Stock Universe in the sidebar and click **'⚡ Scan 125-Min Demand Zones'**.")
+
+# =============================================================
+# HTF TABS: WEEKLY, MONTHLY, QUARTERLY, HALF-YEARLY, YEARLY DZ
+# =============================================================
+with tab_weekly:
+    render_htf_scanner_tab(
+        tf_kind="weekly", icon="📆", title_label="Weekly", state_key="weekly_results",
+        lookback_opts=[5, 3, 10, 2], default_bases=2, default_base_pct=45.0,
+        default_legin_pct=55.0, legin_size_ratio=0.40, default_legout_pct=60.0,
+        default_bo_pct=2.0, default_move_pct=10.0, within_pct=5.0,
+        csv_prefix="Dhan_Weekly_DZ", tsv_name="Dhan_Weekly_DZ_GoogleSheets.tsv"
+    )
+
+with tab_monthly:
+    render_htf_scanner_tab(
+        tf_kind="monthly", icon="🗓️", title_label="Monthly", state_key="monthly_results",
+        lookback_opts=[10, 15, 5, 20], default_bases=3, default_base_pct=50.0,
+        default_legin_pct=50.0, legin_size_ratio=0.35, default_legout_pct=55.0,
+        default_bo_pct=1.0, default_move_pct=8.0, within_pct=7.0,
+        csv_prefix="Dhan_Monthly_DZ", tsv_name="Dhan_Monthly_DZ_GoogleSheets.tsv"
+    )
+
+with tab_quarterly:
+    render_htf_scanner_tab(
+        tf_kind="quarterly", icon="📊", title_label="Quarterly", state_key="quarterly_results",
+        lookback_opts=[15, 20, 10, 25], default_bases=3, default_base_pct=50.0,
+        default_legin_pct=50.0, legin_size_ratio=0.35, default_legout_pct=55.0,
+        default_bo_pct=1.0, default_move_pct=12.0, within_pct=10.0,
+        csv_prefix="Dhan_Quarterly_DZ", tsv_name="Dhan_Quarterly_DZ_GoogleSheets.tsv"
+    )
+
+with tab_half_yearly:
+    render_htf_scanner_tab(
+        tf_kind="half_yearly", icon="📈", title_label="Half-Yearly", state_key="half_yearly_results",
+        lookback_opts=[20, 25, 15, 10], default_bases=2, default_base_pct=50.0,
+        default_legin_pct=50.0, legin_size_ratio=0.35, default_legout_pct=55.0,
+        default_bo_pct=1.0, default_move_pct=15.0, within_pct=12.0,
+        csv_prefix="Dhan_HalfYearly_DZ", tsv_name="Dhan_HalfYearly_DZ_GoogleSheets.tsv"
+    )
+
+with tab_yearly:
+    render_htf_scanner_tab(
+        tf_kind="yearly", icon="🏛️", title_label="Yearly", state_key="yearly_results",
+        lookback_opts=[25, 20, 15, 30], default_bases=2, default_base_pct=50.0,
+        default_legin_pct=50.0, legin_size_ratio=0.35, default_legout_pct=55.0,
+        default_bo_pct=1.0, default_move_pct=20.0, within_pct=15.0,
+        csv_prefix="Dhan_Yearly_DZ", tsv_name="Dhan_Yearly_DZ_GoogleSheets.tsv"
+    )
 
 # =============================================================
 # TAB 3: DAILY-IN-MONTHLY CONFLUENCE (1D + 1M)
@@ -3295,19 +3862,20 @@ with tab_conf:
             horizontal=True,
             key="conf_align_filter"
         )
+        df_conf = filter_df_by_zone_age(df_conf_all, dz_age_filter, dz_age_mode)
         if align_filter == "Inside Monthly DZ only":
-            df_conf = df_conf_all[df_conf_all["_align_cat"] == "Inside Monthly DZ"].reset_index(drop=True)
+            df_conf = df_conf[df_conf["_align_cat"] == "Inside Monthly DZ"].reset_index(drop=True)
         elif align_filter.startswith("0–"):
-            df_conf = df_conf_all[df_conf_all["_align_cat"] == "Above Monthly Prox"].reset_index(drop=True)
+            df_conf = df_conf[df_conf["_align_cat"] == "Above Monthly Prox"].reset_index(drop=True)
         else:
-            df_conf = df_conf_all
+            df_conf = df_conf.reset_index(drop=True)
 
-        conf_cols = [
+        conf_cols = [c for c in [
             "Gfinance ticket", "CMP", "Alignment", "Offset vs M-Prox %",
-            "Daily Base Date", "Daily Proximal", "Daily Distal", "Daily Legout / Move",
+            "Daily Base Date", "Zone Age", "Daily Proximal", "Daily Distal", "Daily Legout / Move",
             "Monthly Base Date", "Monthly Proximal", "Monthly Distal", "Monthly Status",
             "Required fall %"
-        ]
+        ] if c in df_conf.columns]
         conf_colcfg = {
             "CMP": st.column_config.NumberColumn("CMP (₹)", format="%.2f"),
             "Offset vs M-Prox %": st.column_config.NumberColumn("Offset vs M-Prox (%)", format="%.2f"),
@@ -3323,15 +3891,21 @@ with tab_conf:
             st.dataframe(df_conf[conf_cols], column_config=conf_colcfg, use_container_width=True, height=460, hide_index=True)
 
             def _conf_tsv(df_s):
+                sym_c = _col_letter(conf_cols.index("Gfinance ticket"))
+                cmp_c = _col_letter(conf_cols.index("CMP"))
+                prox_c = _col_letter(conf_cols.index("Daily Proximal"))
                 lines = ["\t".join(conf_cols)]
                 for r_i, r in df_s.iterrows():
                     rn = r_i + 2
-                    lines.append(
-                        f"{r['Gfinance ticket']}\t=GOOGLEFINANCE(A{rn}, \"price\")\t{r['Alignment']}\t"
-                        f"{r['Offset vs M-Prox %']}\t{r['Daily Base Date']}\t{r['Daily Proximal']}\t"
-                        f"{r['Daily Distal']}\t{r['Daily Legout / Move']}\t{r['Monthly Base Date']}\t"
-                        f"{r['Monthly Proximal']}\t{r['Monthly Distal']}\t{r['Monthly Status']}\t=(B{rn}-F{rn})/B{rn}"
-                    )
+                    vals = []
+                    for col in conf_cols:
+                        if col == "CMP":
+                            vals.append(f'=GOOGLEFINANCE({sym_c}{rn}, "price")')
+                        elif col == "Required fall %":
+                            vals.append(f"=({cmp_c}{rn}-{prox_c}{rn})/{cmp_c}{rn}")
+                        else:
+                            vals.append(str(r[col]))
+                    lines.append("\t".join(vals))
                 return "\n".join(lines)
 
             dl1, dl2 = st.columns(2)
@@ -3547,7 +4121,7 @@ with tab_wconf:
                 horizontal=True, key="wconf_ltf_filter"
             )
 
-        df_wconf = df_wconf_all.copy()
+        df_wconf = filter_df_by_zone_age(df_wconf_all, dz_age_filter, dz_age_mode).copy()
         if w_align_filter == "Inside Weekly DZ only":
             df_wconf = df_wconf[df_wconf["_align_cat"] == "Inside Weekly DZ"]
         elif w_align_filter.startswith("0–"):
@@ -3558,12 +4132,12 @@ with tab_wconf:
             df_wconf = df_wconf[df_wconf["LTF"] == "125m"]
         df_wconf = df_wconf.reset_index(drop=True)
 
-        wconf_cols = [
+        wconf_cols = [c for c in [
             "Gfinance ticket", "LTF", "CMP", "Alignment", "Offset vs W-Prox %",
-            "LTF Base Date", "LTF Proximal", "LTF Distal", "LTF Legout / Move",
+            "LTF Base Date", "Zone Age", "LTF Proximal", "LTF Distal", "LTF Legout / Move",
             "Weekly Base Date", "Weekly Proximal", "Weekly Distal", "Weekly Status",
             "Required fall %"
-        ]
+        ] if c in df_wconf.columns]
         wconf_colcfg = {
             "CMP": st.column_config.NumberColumn("CMP (₹)", format="%.2f"),
             "Offset vs W-Prox %": st.column_config.NumberColumn("Offset vs W-Prox (%)", format="%.2f"),
@@ -3579,16 +4153,21 @@ with tab_wconf:
             st.dataframe(df_wconf[wconf_cols], column_config=wconf_colcfg, use_container_width=True, height=460, hide_index=True)
 
             def _wconf_tsv(df_s):
+                sym_c = _col_letter(wconf_cols.index("Gfinance ticket"))
+                cmp_c = _col_letter(wconf_cols.index("CMP"))
+                prox_c = _col_letter(wconf_cols.index("LTF Proximal"))
                 lines = ["\t".join(wconf_cols)]
                 for r_i, r in df_s.iterrows():
                     rn = r_i + 2
-                    lines.append(
-                        f"{r['Gfinance ticket']}\t{r['LTF']}\t=GOOGLEFINANCE(A{rn}, \"price\")\t"
-                        f"{r['Alignment']}\t{r['Offset vs W-Prox %']}\t{r['LTF Base Date']}\t"
-                        f"{r['LTF Proximal']}\t{r['LTF Distal']}\t{r['LTF Legout / Move']}\t"
-                        f"{r['Weekly Base Date']}\t{r['Weekly Proximal']}\t{r['Weekly Distal']}\t"
-                        f"{r['Weekly Status']}\t=(C{rn}-G{rn})/C{rn}"
-                    )
+                    vals = []
+                    for col in wconf_cols:
+                        if col == "CMP":
+                            vals.append(f'=GOOGLEFINANCE({sym_c}{rn}, "price")')
+                        elif col == "Required fall %":
+                            vals.append(f"=({cmp_c}{rn}-{prox_c}{rn})/{cmp_c}{rn}")
+                        else:
+                            vals.append(str(r[col]))
+                    lines.append("\t".join(vals))
                 return "\n".join(lines)
 
             wdl1, wdl2 = st.columns(2)
