@@ -11,7 +11,7 @@ import warnings
 import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 import numpy as np
 import pandas as pd
@@ -1402,9 +1402,23 @@ else:
                                    50 if (total_available - _smin) >= 50 else 1)
 
 st.sidebar.markdown("---")
+CHART_PLATFORMS = {
+    "Dhan TradingView (tv.dhan.co)": "https://tv.dhan.co/?symbol=NSE:",
+    "Dhan TradingCharts (charts.dhan.co)": "https://charts.dhan.co/?symbol=NSE:",
+    "TradingView.com (NSE)": "https://www.tradingview.com/chart/?symbol=NSE:",
+}
+
 st.sidebar.title("⚙️ Global Zone Settings")
 test_buffer_pct = st.sidebar.number_input("Proximal Touch Buffer %", value=0.25, step=0.05, key="sb_buf_pct")
 allow_pause_candle = st.sidebar.selectbox("Allow 1 Pause Base Candle", [True, False], index=0, key="sb_pause")
+selected_chart_platform = st.sidebar.selectbox(
+    "Chart on Stock Click (NSE)",
+    list(CHART_PLATFORMS.keys()),
+    index=0,
+    key="sb_chart_platform",
+    help="Clicking any stock name in the scan results opens its NSE chart on Dhan (requires an active Dhan login in your browser).",
+)
+chart_base_url = CHART_PLATFORMS[selected_chart_platform]
 
 st.sidebar.markdown("---")
 st.sidebar.title("⏳ Zone Age Filter")
@@ -1567,6 +1581,15 @@ def build_sheets_tsv(df_show, cols, is_short=False):
     return "\n".join(lines)
 
 
+def _with_dhan_chart_links(df_disp, base_url):
+    out = df_disp.copy()
+    if "Gfinance ticket" in out.columns:
+        out["Gfinance ticket"] = out["Gfinance ticket"].astype(str).map(
+            lambda s: f"{base_url}{quote(s.split(':', 1)[-1].strip(), safe='-_')}"
+        )
+    return out
+
+
 def _style_quality_df(df_disp):
     if len(df_disp) > MAX_STYLED_ROWS or "Quality" not in df_disp.columns:
         return df_disp
@@ -1651,6 +1674,11 @@ with tab_tested:
             t_cols = ["Gfinance ticket", "Quality", "Quality Notes", "CMP", "Zone State", "Last Tested", "Tested Ago",
                       "Tests", "Max Depth %", "Base date", "Zone Age", "Proximal", "Distal", "Legout candles", "Legout % move", "Dist from Prox %"]
             t_cfg = {
+                "Gfinance ticket": st.column_config.LinkColumn(
+                    "Stock (Dhan NSE Chart)",
+                    display_text=r"symbol=([^&]+)$",
+                    help="Click stock name to open NSE chart on Dhan.",
+                ),
                 "CMP": st.column_config.NumberColumn("CMP (₹)", format="%.2f"),
                 "Max Depth %": st.column_config.NumberColumn("Max Depth (%)", format="%.1f"),
                 "Proximal": st.column_config.NumberColumn("Proximal (₹)", format="%.2f"),
@@ -1658,7 +1686,7 @@ with tab_tested:
                 "Dist from Prox %": st.column_config.NumberColumn("Dist from Prox (%)", format="%.2f"),
             }
             st.markdown(f"### 🔄 Tested {selected_tf} {_zone_noun} (Intact — Distal Not Broken)")
-            st.dataframe(_style_quality_df(df_t[t_cols]), column_config=t_cfg, use_container_width=True, height=470, hide_index=True)
+            st.dataframe(_style_quality_df(_with_dhan_chart_links(df_t[t_cols], chart_base_url)), column_config=t_cfg, use_container_width=True, height=470, hide_index=True)
             _export_buttons(df_t, t_cols, "Tested", "Tested", "tested")
 
 # TAB 2: UNTESTED ZONES
@@ -1695,11 +1723,16 @@ with tab_untested:
 
             u_cols = ["Gfinance ticket", "Quality", "Quality Notes", "CMP", "Base date", "Zone Age", "Proximal", "Distal", "Legout candles", "Legout % move", req_col]
             u_cfg = {
+                "Gfinance ticket": st.column_config.LinkColumn(
+                    "Stock (Dhan NSE Chart)",
+                    display_text=r"symbol=([^&]+)$",
+                    help="Click stock name to open NSE chart on Dhan.",
+                ),
                 "CMP": st.column_config.NumberColumn("CMP (₹)", format="%.2f"),
                 "Proximal": st.column_config.NumberColumn("Proximal (₹)", format="%.2f"),
                 "Distal": st.column_config.NumberColumn("Distal (₹)", format="%.2f"),
                 req_col: st.column_config.NumberColumn(req_col.replace("%", "(%)"), format="%.2f"),
             }
             st.markdown(f"### 🎯 Untested {selected_tf} {_zone_noun}")
-            st.dataframe(_style_quality_df(df_u[u_cols]), column_config=u_cfg, use_container_width=True, height=470, hide_index=True)
+            st.dataframe(_style_quality_df(_with_dhan_chart_links(df_u[u_cols], chart_base_url)), column_config=u_cfg, use_container_width=True, height=470, hide_index=True)
             _export_buttons(df_u, u_cols, "Untested", "Untested", "untested")
