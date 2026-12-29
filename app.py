@@ -1,10 +1,12 @@
 
+
 import base64
 import gzip
 import io
 import json
 import os
 import pickle
+import re
 import shutil
 import threading
 import time
@@ -504,6 +506,8 @@ def load_leverage_lists():
 # 1. NSE UNIVERSE & DHAN SCRIP MASTER
 # -------------------------------------------------------------
 SCRIP_MASTER_CACHE = os.path.join(CACHE_ROOT, "scrip_master_nse_eq.json")
+SCRIP_NAMES_CACHE = os.path.join(CACHE_ROOT, "scrip_names_nse_eq.json")
+NSE_NAMES_CACHE = os.path.join(CACHE_ROOT, "nse_company_names.json")
 
 
 @st.cache_data(ttl=86400, show_spinner="Loading Dhan scrip master...")
@@ -512,10 +516,8 @@ def _fetch_scrip_master():
     try:
         res = requests.get("https://images.dhan.co/api-data/api-scrip-master.csv", headers=headers, timeout=(6, 20))
         res.raise_for_status()
-        df = pd.read_csv(
-            io.StringIO(res.text), low_memory=False,
-            usecols=["SEM_EXM_EXCH_ID", "SEM_SERIES", "SEM_TRADING_SYMBOL", "SEM_SMST_SECURITY_ID"],
-        )
+        wanted = {"SEM_EXM_EXCH_ID", "SEM_SERIES", "SEM_TRADING_SYMBOL", "SEM_SMST_SECURITY_ID", "SM_SYMBOL_NAME"}
+        df = pd.read_csv(io.StringIO(res.text), low_memory=False, usecols=lambda c: c in wanted)
         df = df[
             (df["SEM_EXM_EXCH_ID"].astype(str).str.strip() == "NSE")
             & (df["SEM_SERIES"].astype(str).str.strip() == "EQ")
@@ -530,6 +532,10 @@ def _fetch_scrip_master():
             os.makedirs(CACHE_ROOT, exist_ok=True)
             with open(SCRIP_MASTER_CACHE, "w", encoding="utf-8") as f:
                 json.dump(mapping, f)
+            if "SM_SYMBOL_NAME" in df.columns:
+                nm_map = dict(zip(df["SYM"], df["SM_SYMBOL_NAME"].fillna("").astype(str).str.strip()))
+                with open(SCRIP_NAMES_CACHE, "w", encoding="utf-8") as f:
+                    json.dump(nm_map, f)
         except Exception:
             pass
         return mapping
@@ -1403,22 +1409,100 @@ else:
                                    50 if (total_available - _smin) >= 50 else 1)
 
 st.sidebar.markdown("---")
+_DHAN_SLUG_OVERRIDES = {
+    "TCS": "tcs-tata-consultancy-services-ltd",
+    "LT": "lt-larsen-toubro-ltd",
+    "DMART": "dmart-avenue-supermarts-ltd",
+    "MARUTI": "maruti-suzuki-ltd",
+    "SUNPHARMA": "sun-pharmaceutical-ltd",
+    "TITAN": "titan-ltd",
+    "SBIN": "state-bank-of-india-ltd",
+    "M&M": "mahindra-mahindra-ltd",
+    "KOTAKBANK": "kotak-mahindra-bank-ltd",
+    "HINDUNILVR": "hindustan-unilever-ltd",
+    "LTIM": "ltimindtree-ltd",
+    "SMLMAH": "sml-isuzu-ltd",
+    "SAREGAMA": "saregama-india-ltd",
+}
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def _fetch_nse_company_names():
+    """Maps NSE SYMBOL -> official company name from NSE EQUITY_L.csv (with local & Dhan scrip-master fallback)."""
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    names = {}
+    if os.path.exists(SCRIP_NAMES_CACHE):
+        try:
+            with open(SCRIP_NAMES_CACHE, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                names.update(loaded)
+        except Exception:
+            pass
+    try:
+        res = requests.get("https://archives.nseindia.com/content/equities/EQUITY_L.csv", headers=headers, timeout=(5, 15))
+        res.raise_for_status()
+        df = pd.read_csv(io.StringIO(res.text))
+        df.columns = [c.strip() for c in df.columns]
+        if "SYMBOL" in df.columns and "NAME OF COMPANY" in df.columns:
+            nse_map = dict(zip(
+                df["SYMBOL"].astype(str).str.strip().str.upper(),
+                df["NAME OF COMPANY"].astype(str).str.strip(),
+            ))
+            names.update(nse_map)
+            try:
+                os.makedirs(CACHE_ROOT, exist_ok=True)
+                with open(NSE_NAMES_CACHE, "w", encoding="utf-8") as f:
+                    json.dump(nse_map, f)
+            except Exception:
+                pass
+            return names
+    except Exception:
+        if os.path.exists(NSE_NAMES_CACHE):
+            try:
+                with open(NSE_NAMES_CACHE, "r", encoding="utf-8") as f:
+                    names.update(json.load(f))
+            except Exception:
+                pass
+    return names
+
+
+def build_dhan_chart_url(sym, name_map):
+    s = str(sym).strip().upper()
+    if s in _DHAN_SLUG_OVERRIDES:
+        slug = _DHAN_SLUG_OVERRIDES[s]
+    else:
+        raw_name = str(name_map.get(s) or s).lower().strip()
+        raw_name = re.sub(r"\blimited\b", "ltd", raw_name)
+        raw_name = raw_name.replace("&", " ")
+        slug = re.sub(r"[^a-z0-9]+", "-", raw_name).strip("-")
+        if slug and not slug.endswith("-ltd"):
+            slug = f"{slug}-ltd"
+    return f"https://dhan.co/stocks/{slug}-chart/#NSE:{quote(s, safe='-_&')}"
+
+
+_nse_name_map = _fetch_nse_company_names()
+
 CHART_PLATFORMS = {
+    "Dhan Live Chart (dhan.co — NSE)": (
+        lambda sym: build_dhan_chart_url(sym, _nse_name_map),
+        r"#(.+)$",
+    ),
     "TradingView India (NSE — Connect Dhan)": (
-        lambda sym: f"https://in.tradingview.com/chart/?symbol=NSE:{quote(sym.replace('&', '_').replace('-', '_'), safe='_')}",
-        r"symbol=([^&]+)$",
+        lambda sym: f"https://in.tradingview.com/chart/?symbol=NSE:{quote(sym.replace('&', '_').replace('-', '_'), safe='_')}#NSE:{quote(sym, safe='-_&')}",
+        r"#(.+)$",
     ),
     "Chartink (NSE)": (
-        lambda sym: f"https://chartink.com/stocks-new?symbol={quote(sym, safe='-_')}",
-        r"symbol=([^&]+)$",
+        lambda sym: f"https://chartink.com/stocks-new?symbol={quote(sym, safe='-_')}#NSE:{quote(sym, safe='-_&')}",
+        r"#(.+)$",
     ),
     "Screener.in (NSE)": (
-        lambda sym: f"https://www.screener.in/company/{quote(sym, safe='-_')}/",
-        r"/company/([^/]+)/$",
+        lambda sym: f"https://www.screener.in/company/{quote(sym, safe='-_')}/#NSE:{quote(sym, safe='-_&')}",
+        r"#(.+)$",
     ),
     "Google Finance (NSE)": (
-        lambda sym: f"https://www.google.com/finance/quote/{quote(sym, safe='-_')}:NSE",
-        r"/quote/([^?]+)$",
+        lambda sym: f"https://www.google.com/finance/quote/{quote(sym, safe='-_')}:NSE#NSE:{quote(sym, safe='-_&')}",
+        r"#(.+)$",
     ),
 }
 
@@ -1430,7 +1514,7 @@ selected_chart_platform = st.sidebar.selectbox(
     list(CHART_PLATFORMS.keys()),
     index=0,
     key="sb_chart_platform",
-    help="Note: tv.dhan.co does not support direct ?symbol= URLs. Use TradingView India (link your Dhan account in Trading Panel) for 1-click NSE charts, or download the tv.dhan.co Watchlist file below.",
+    help="Clicking any stock name opens Dhan's live NSE chart page (dhan.co/stocks/<company>-chart/) with Trade from Charts. You can also switch to TradingView India or export a tv.dhan.co Watchlist below.",
 )
 chart_url_fn, chart_display_rx = CHART_PLATFORMS[selected_chart_platform]
 
@@ -1700,7 +1784,7 @@ with tab_tested:
                       "Tests", "Max Depth %", "Base date", "Zone Age", "Proximal", "Distal", "Legout candles", "Legout % move", "Dist from Prox %"]
             t_cfg = {
                 "Gfinance ticket": st.column_config.LinkColumn(
-                    "Stock (Click for NSE Chart)",
+                    "Stock (Dhan NSE Chart)",
                     display_text=chart_display_rx,
                     help="Click stock name to open its live NSE chart.",
                 ),
@@ -1749,7 +1833,7 @@ with tab_untested:
             u_cols = ["Gfinance ticket", "Quality", "Quality Notes", "CMP", "Base date", "Zone Age", "Proximal", "Distal", "Legout candles", "Legout % move", req_col]
             u_cfg = {
                 "Gfinance ticket": st.column_config.LinkColumn(
-                    "Stock (Click for NSE Chart)",
+                    "Stock (Dhan NSE Chart)",
                     display_text=chart_display_rx,
                     help="Click stock name to open its live NSE chart.",
                 ),
