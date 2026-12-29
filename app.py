@@ -1,3 +1,4 @@
+
 import base64
 import gzip
 import io
@@ -1403,9 +1404,22 @@ else:
 
 st.sidebar.markdown("---")
 CHART_PLATFORMS = {
-    "Dhan TradingView (tv.dhan.co)": "https://tv.dhan.co/?symbol=NSE:",
-    "Dhan TradingCharts (charts.dhan.co)": "https://charts.dhan.co/?symbol=NSE:",
-    "TradingView.com (NSE)": "https://www.tradingview.com/chart/?symbol=NSE:",
+    "TradingView India (NSE — Connect Dhan)": (
+        lambda sym: f"https://in.tradingview.com/chart/?symbol=NSE:{quote(sym.replace('&', '_').replace('-', '_'), safe='_')}",
+        r"symbol=([^&]+)$",
+    ),
+    "Chartink (NSE)": (
+        lambda sym: f"https://chartink.com/stocks-new?symbol={quote(sym, safe='-_')}",
+        r"symbol=([^&]+)$",
+    ),
+    "Screener.in (NSE)": (
+        lambda sym: f"https://www.screener.in/company/{quote(sym, safe='-_')}/",
+        r"/company/([^/]+)/$",
+    ),
+    "Google Finance (NSE)": (
+        lambda sym: f"https://www.google.com/finance/quote/{quote(sym, safe='-_')}:NSE",
+        r"/quote/([^?]+)$",
+    ),
 }
 
 st.sidebar.title("⚙️ Global Zone Settings")
@@ -1416,9 +1430,9 @@ selected_chart_platform = st.sidebar.selectbox(
     list(CHART_PLATFORMS.keys()),
     index=0,
     key="sb_chart_platform",
-    help="Clicking any stock name in the scan results opens its NSE chart on Dhan (requires an active Dhan login in your browser).",
+    help="Note: tv.dhan.co does not support direct ?symbol= URLs. Use TradingView India (link your Dhan account in Trading Panel) for 1-click NSE charts, or download the tv.dhan.co Watchlist file below.",
 )
-chart_base_url = CHART_PLATFORMS[selected_chart_platform]
+chart_url_fn, chart_display_rx = CHART_PLATFORMS[selected_chart_platform]
 
 st.sidebar.markdown("---")
 st.sidebar.title("⏳ Zone Age Filter")
@@ -1581,11 +1595,11 @@ def build_sheets_tsv(df_show, cols, is_short=False):
     return "\n".join(lines)
 
 
-def _with_dhan_chart_links(df_disp, base_url):
+def _with_chart_links(df_disp, url_fn):
     out = df_disp.copy()
     if "Gfinance ticket" in out.columns:
         out["Gfinance ticket"] = out["Gfinance ticket"].astype(str).map(
-            lambda s: f"{base_url}{quote(s.split(':', 1)[-1].strip(), safe='-_')}"
+            lambda s: url_fn(s.split(":", 1)[-1].strip())
         )
     return out
 
@@ -1604,17 +1618,28 @@ def _metric_row(items):
 
 
 def _export_buttons(df_disp, cols, tag, prefix_file, key_prefix):
-    c1, c2 = st.columns(2)
+    uniq_syms = list(dict.fromkeys(
+        s.split(":", 1)[-1].strip() for s in df_disp["Gfinance ticket"].astype(str)
+    ))
+    dhan_wl_txt = "\n".join(uniq_syms)
+    c1, c2, c3, c4 = st.columns([1.15, 1.25, 1.35, 0.95])
     c1.download_button(
-        f"📥 Download {tag} {_zone_short} CSV", data=df_disp[cols].to_csv(index=False).encode("utf-8"),
+        f"📥 {tag} {_zone_short} CSV", data=df_disp[cols].to_csv(index=False).encode("utf-8"),
         file_name=f"Dhan_{prefix_file}_{_tf_kind}_{_zone_short}_{selected_universe.split()[0]}_{datetime.now().strftime('%Y-%m-%d')}.csv",
         mime="text/csv", use_container_width=True, key=f"dl_{key_prefix}_csv",
     )
     c2.download_button(
-        f"📋 Download Google Sheets TSV ({tag} {_zone_short})", data=build_sheets_tsv(df_disp, cols, _is_short),
+        f"📋 Google Sheets TSV", data=build_sheets_tsv(df_disp, cols, _is_short),
         file_name=f"Dhan_{prefix_file}_{_tf_kind}_{_zone_short}_GoogleSheets.tsv",
         mime="text/tab-separated-values", use_container_width=True, key=f"dl_{key_prefix}_tsv",
     )
+    c3.download_button(
+        f"📤 tv.dhan.co Watchlist ({len(uniq_syms)})", data=dhan_wl_txt.encode("utf-8"),
+        file_name=f"tv_dhan_{prefix_file}_{_tf_kind}_{_zone_short}_{datetime.now().strftime('%Y-%m-%d')}.txt",
+        mime="text/plain", use_container_width=True, key=f"dl_{key_prefix}_dhan_wl",
+        help="Import into tv.dhan.co via User Settings -> Charts -> Import to Watchlist to cycle all charts directly on Dhan.",
+    )
+    c4.link_button("📈 Open tv.dhan.co", "https://tv.dhan.co/", use_container_width=True)
 
 
 # -------------------------------------------------------------
@@ -1675,9 +1700,9 @@ with tab_tested:
                       "Tests", "Max Depth %", "Base date", "Zone Age", "Proximal", "Distal", "Legout candles", "Legout % move", "Dist from Prox %"]
             t_cfg = {
                 "Gfinance ticket": st.column_config.LinkColumn(
-                    "Stock (Dhan NSE Chart)",
-                    display_text=r"symbol=([^&]+)$",
-                    help="Click stock name to open NSE chart on Dhan.",
+                    "Stock (Click for NSE Chart)",
+                    display_text=chart_display_rx,
+                    help="Click stock name to open its live NSE chart.",
                 ),
                 "CMP": st.column_config.NumberColumn("CMP (₹)", format="%.2f"),
                 "Max Depth %": st.column_config.NumberColumn("Max Depth (%)", format="%.1f"),
@@ -1686,7 +1711,7 @@ with tab_tested:
                 "Dist from Prox %": st.column_config.NumberColumn("Dist from Prox (%)", format="%.2f"),
             }
             st.markdown(f"### 🔄 Tested {selected_tf} {_zone_noun} (Intact — Distal Not Broken)")
-            st.dataframe(_style_quality_df(_with_dhan_chart_links(df_t[t_cols], chart_base_url)), column_config=t_cfg, use_container_width=True, height=470, hide_index=True)
+            st.dataframe(_style_quality_df(_with_chart_links(df_t[t_cols], chart_url_fn)), column_config=t_cfg, use_container_width=True, height=470, hide_index=True)
             _export_buttons(df_t, t_cols, "Tested", "Tested", "tested")
 
 # TAB 2: UNTESTED ZONES
@@ -1724,9 +1749,9 @@ with tab_untested:
             u_cols = ["Gfinance ticket", "Quality", "Quality Notes", "CMP", "Base date", "Zone Age", "Proximal", "Distal", "Legout candles", "Legout % move", req_col]
             u_cfg = {
                 "Gfinance ticket": st.column_config.LinkColumn(
-                    "Stock (Dhan NSE Chart)",
-                    display_text=r"symbol=([^&]+)$",
-                    help="Click stock name to open NSE chart on Dhan.",
+                    "Stock (Click for NSE Chart)",
+                    display_text=chart_display_rx,
+                    help="Click stock name to open its live NSE chart.",
                 ),
                 "CMP": st.column_config.NumberColumn("CMP (₹)", format="%.2f"),
                 "Proximal": st.column_config.NumberColumn("Proximal (₹)", format="%.2f"),
@@ -1734,5 +1759,5 @@ with tab_untested:
                 req_col: st.column_config.NumberColumn(req_col.replace("%", "(%)"), format="%.2f"),
             }
             st.markdown(f"### 🎯 Untested {selected_tf} {_zone_noun}")
-            st.dataframe(_style_quality_df(_with_dhan_chart_links(df_u[u_cols], chart_base_url)), column_config=u_cfg, use_container_width=True, height=470, hide_index=True)
+            st.dataframe(_style_quality_df(_with_chart_links(df_u[u_cols], chart_url_fn)), column_config=u_cfg, use_container_width=True, height=470, hide_index=True)
             _export_buttons(df_u, u_cols, "Untested", "Untested", "untested")
