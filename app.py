@@ -1,5 +1,4 @@
 
-
 import base64
 import gzip
 import io
@@ -1484,7 +1483,11 @@ def build_dhan_chart_url(sym, name_map):
 _nse_name_map = _fetch_nse_company_names()
 
 CHART_PLATFORMS = {
-    "Dhan Live Chart (dhan.co — NSE)": (
+    "Dhan TradingView (tv.dhan.co)": (
+        lambda sym: f"https://tv.dhan.co/#NSE:{quote(sym.strip().upper(), safe='-_&')}",
+        r"#(.+)$",
+    ),
+    "Dhan Live Chart (dhan.co — Per-Stock NSE)": (
         lambda sym: build_dhan_chart_url(sym, _nse_name_map),
         r"#(.+)$",
     ),
@@ -1514,7 +1517,7 @@ selected_chart_platform = st.sidebar.selectbox(
     list(CHART_PLATFORMS.keys()),
     index=0,
     key="sb_chart_platform",
-    help="Clicking any stock name opens Dhan's live NSE chart page (dhan.co/stocks/<company>-chart/) with Trade from Charts. You can also switch to TradingView India or export a tv.dhan.co Watchlist below.",
+    help="Default opens https://tv.dhan.co/ directly (uses a clean URL hash so tv.dhan.co loads without error; type the ticker or import the tv.dhan.co Watchlist file below to cycle all scanned stocks). Switch to Dhan Live Chart (dhan.co) or TradingView India for auto-loaded per-stock charts.",
 )
 chart_url_fn, chart_display_rx = CHART_PLATFORMS[selected_chart_platform]
 
