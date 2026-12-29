@@ -1,6 +1,3 @@
-
-
-
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -20,7 +17,7 @@ from datetime import datetime, timedelta
 warnings.filterwarnings('ignore')
 
 st.set_page_config(
-    page_title="DhanHQ NSE Demand Zone Scanner & Backtester",
+    page_title="DhanHQ NSE Demand & Supply Zone Scanner",
     page_icon="🎯",
     layout="wide",
     initial_sidebar_state="expanded"
@@ -888,43 +885,6 @@ def get_special_session_dates(df, check_start_time=True, min_start_cutoff_hm=(10
     return special
 
 
-def calc_dhan_intraday_charges(qty, entry_price, exit_price, is_short=False, slippage_pct=0.0):
-    """Dhan NSE Intraday Equity charges: Brokerage (min ₹20 or 0.03%/leg) + STT (0.025% sell)
-    + NSE txn (0.00297%) + SEBI (0.0001%) + Stamp (0.003% buy) + 18% GST + optional slippage."""
-    if qty <= 0 or entry_price <= 0 or exit_price <= 0:
-        return 0.0
-    entry_val = qty * entry_price
-    exit_val = qty * exit_price
-    buy_val, sell_val = (exit_val, entry_val) if is_short else (entry_val, exit_val)
-    turnover = buy_val + sell_val
-    brokerage = min(20.0, 0.0003 * buy_val) + min(20.0, 0.0003 * sell_val)
-    stt = 0.00025 * sell_val
-    exch = 0.0000297 * turnover
-    sebi = 0.000001 * turnover
-    stamp = 0.00003 * buy_val
-    gst = 0.18 * (brokerage + exch + sebi)
-    slippage = (max(0.0, float(slippage_pct)) / 100.0) * turnover
-    return round(brokerage + stt + exch + sebi + stamp + gst + slippage, 2)
-
-
-def calc_dhan_delivery_charges(qty, entry_price, exit_price, slippage_pct=0.0):
-    """Dhan NSE Equity Delivery charges (multi-day Longs): ₹0 brokerage + STT (0.1% buy & sell)
-    + NSE txn (0.00297%) + SEBI (0.0001%) + Stamp (0.015% buy) + 18% GST on txn/SEBI + optional slippage."""
-    if qty <= 0 or entry_price <= 0 or exit_price <= 0:
-        return 0.0
-    buy_val = qty * entry_price
-    sell_val = qty * exit_price
-    turnover = buy_val + sell_val
-    brokerage = 0.0
-    stt = 0.001 * turnover
-    exch = 0.0000297 * turnover
-    sebi = 0.000001 * turnover
-    stamp = 0.00015 * buy_val
-    gst = 0.18 * (brokerage + exch + sebi)
-    slippage = (max(0.0, float(slippage_pct)) / 100.0) * turnover
-    return round(brokerage + stt + exch + sebi + stamp + gst + slippage, 2)
-
-
 def fetch_dhan_125m_incremental(security_id, access_token, req_from_dt, req_to_dt, force_refresh=False):
     df_25, api_called = fetch_dhan_intraday_incremental(
         security_id, access_token, req_from_dt, req_to_dt, interval="25", force_refresh=force_refresh
@@ -934,27 +894,13 @@ def fetch_dhan_125m_incremental(security_id, access_token, req_from_dt, req_to_d
     return build_125m_bars(df_25), api_called
 
 
-def fetch_dhan_1m_for_date(security_id, access_token, target_date):
-    """Fetches and caches 1-minute candles for a single trading date to resolve intra-bar look-ahead bias."""
-    cache_path = os.path.join(INTRA1_CACHE_DIR, f"{security_id}_{target_date.isoformat()}.pkl")
-    cached = _load_cached_df(cache_path)
-    if cached is not None:
-        return cached, False
-
-    day_start = datetime.combine(target_date, datetime.min.time())
-    day_end = datetime.combine(target_date, datetime.max.time())
-    df_1m = None
-    for attempt in range(3):
-        df_1m = _api_fetch_intraday_chunks(security_id, access_token, day_start, day_end, interval="1")
-        if df_1m is not None:
-            break
-        time.sleep(1.2 * (attempt + 1))
-
-    if df_1m is not None and not df_1m.empty:
-        if target_date < get_expected_latest_market_date() or not is_market_live_now():
-            _save_cached_df(df_1m, cache_path)
-        return df_1m, True
-    return None, True
+def fetch_dhan_75m_incremental(security_id, access_token, req_from_dt, req_to_dt, force_refresh=False):
+    df_25, api_called = fetch_dhan_intraday_incremental(
+        security_id, access_token, req_from_dt, req_to_dt, interval="25", force_refresh=force_refresh
+    )
+    if df_25 is None or df_25.empty:
+        return None, api_called
+    return build_75m_bars(df_25), api_called
 
 
 def _build_session_bars(df_25, bar_mins):
@@ -989,145 +935,70 @@ def build_75m_bars(df_25):
 
 
 # -------------------------------------------------------------
-# 3. PATTERN DETECTION (vectorised with numpy; identical rules to the original)
+# 3. TIMEFRAME CONFIG, HTF BUILDERS & UNIFIED A+ / A ZONE ENGINE
 # -------------------------------------------------------------
-def extract_all_valid_dz_patterns(df, min_price=60.0, base_ratio_max=0.40,
-                                  leg_ratio_min=0.65, bo_pct=0.01, min_move_pct=7.0,
-                                  gap_up_pct=0.015, allow_pause=True, is_intraday=False, side="long",
-                                  excluded_dates=None):
-    """side='long' finds demand zones (rally-base-rally...), side='short' finds supply zones (the mirror image:
-    big-body leg-in, small base, then bearish / gap-down leg-out(s) closing below the base)."""
-    if df is None or len(df) < 5:
-        return []
-    short = (side == "short")
+ZONE_TYPES = ["Demand Zone (Long)", "Supply Zone (Short)"]
+SCAN_TIMEFRAMES = [
+    "75-Min (75m)",
+    "125-Min (125m)",
+    "Daily (1D)",
+    "Weekly (1W)",
+    "Monthly (1M)",
+    "Quarterly (1Q)",
+    "Half-Yearly (6M)",
+    "Yearly (1Y)",
+]
 
-    o = df['Open'].to_numpy(dtype=float)
-    h = df['High'].to_numpy(dtype=float)
-    l = df['Low'].to_numpy(dtype=float)
-    c = df['Close'].to_numpy(dtype=float)
-    n = len(df)
-
-    rng = h - l
-    rng = np.where(rng == 0, np.nan, rng)
-    with np.errstate(invalid='ignore', divide='ignore'):
-        ratio = np.abs(c - o) / rng
-        prev_close = np.empty(n)
-        prev_close[0] = np.nan
-        prev_close[1:] = c[:-1]
-        is_leg_in = ratio > leg_ratio_min
-        is_base = ratio < base_ratio_max
-        is_dir = (c < o) if short else (c > o)      # leg-out direction: bearish for supply, bullish for demand
-        std_lo = is_dir & (ratio > leg_ratio_min)
-        if short:
-            gap_lo = is_dir & ~np.isnan(prev_close) & (o <= prev_close * (1.0 - gap_up_pct))
-        else:
-            gap_lo = is_dir & ~np.isnan(prev_close) & (o >= prev_close * (1.0 + gap_up_pct))
-    is_lo = std_lo | gap_lo
-
-    one = np.zeros(n, dtype=bool)
-    two = np.zeros(n, dtype=bool)
-    one[3:] = is_lo[3:] & is_base[2:n - 1] & is_leg_in[1:n - 2]
-    if n > 4:
-        two[4:] = is_lo[4:] & is_base[3:n - 1] & is_base[2:n - 2] & is_leg_in[1:n - 3]
-
-    date_fmt = '%Y-%m-%d %H:%M' if is_intraday else '%Y-%m-%d'
-    patterns = []
-
-    bar_dates = df.index.date if excluded_dates else None
-    for i in np.flatnonzero(one | two):
-        i = int(i)
-        if excluded_dates:
-            legin_idx_chk = (i - 2) if one[i] else (i - 3)
-            if any(bar_dates[k] in excluded_dates for k in range(legin_idx_chk, i + 1)):
-                continue
-        base_close = c[i - 1]
-        is_gap_first = bool(gap_lo[i])
-
-        if one[i]:
-            legin_range = rng[i - 2]
-            base_edge = l[i - 1] if short else h[i - 1]          # base extreme the leg-out must break
-            if short:
-                proximal, distal = min(o[i - 1], c[i - 1]), h[i - 1]
-            else:
-                proximal, distal = max(o[i - 1], c[i - 1]), l[i - 1]
-            two_base = False
-        else:
-            legin_range = rng[i - 3]
-            if short:
-                base_edge = min(l[i - 1], l[i - 2])
-                proximal = min(o[i - 1], c[i - 1], o[i - 2], c[i - 2])
-                distal = max(h[i - 1], h[i - 2])
-            else:
-                base_edge = max(h[i - 1], h[i - 2])
-                proximal = max(o[i - 1], c[i - 1], o[i - 2], c[i - 2])
-                distal = min(l[i - 1], l[i - 2])
-            two_base = True
-
-        effective_legout_range = (
-            max(h[i], base_close) - min(l[i], base_close) if is_gap_first else rng[i]
-        )
-        if legin_range < 0.5 * effective_legout_range:
-            continue
-        if short:
-            if c[i] > (base_edge * (1.0 - bo_pct)):
-                continue
-        elif c[i] < (base_edge * (1.0 + bo_pct)):
-            continue
-
-        curr = i
-        total_legouts = 1
-        pause_used = False
-        gap_used = is_gap_first
-
-        while curr + 1 < n:
-            if is_lo[curr + 1]:
-                if gap_lo[curr + 1]:
-                    gap_used = True
-                curr += 1
-                total_legouts += 1
-            elif allow_pause and not pause_used and is_base[curr + 1] and (curr + 2 < n) and is_lo[curr + 2]:
-                if gap_lo[curr + 2]:
-                    gap_used = True
-                curr += 2
-                total_legouts += 1
-                pause_used = True
-            else:
-                break
-
-        pct_move = (((base_close - c[curr]) if short else (c[curr] - base_close)) / base_close) * 100.0
-        if pct_move < min_move_pct:
-            continue
-        if proximal <= min_price or distal <= min_price:
-            continue
-
-        tags = []
-        if pause_used:
-            tags.append("incl. pause")
-        if gap_used:
-            tags.append("gap-down" if short else "gap-up")
-        legout_label = f"{total_legouts} ({', '.join(tags)})" if tags else str(total_legouts)
-
-        if two_base:
-            base_date_str = f"{df.index[i - 2].strftime(date_fmt)} to {df.index[i - 1].strftime(date_fmt)}"
-        else:
-            base_date_str = df.index[i - 1].strftime(date_fmt)
-
-        patterns.append({
-            "first_legout_idx": i,
-            "last_legout_idx": curr,
-            "legout_end_ts": df.index[curr],
-            "first_legout_ts": df.index[i],
-            "base_end_ts": df.index[i - 1],
-            "base_date": base_date_str,
-            "proximal": float(proximal),
-            "distal": float(distal),
-            "legout_candles": legout_label,
-            "pct_move": round(pct_move, 2),
-            "side": side
-        })
-
-    return patterns
-
+TF_CONFIG = {
+    "75-Min (75m)": {
+        "kind": "75m", "is_intraday": True, "unit": "Days", "lookback_opts": [90, 180, 365],
+        "within_pct": 2.0, "default_recent_test": "Last 15 Days",
+        "ap": {"max_bases": 2, "base_pct": 40.0, "legin_pct": 65.0, "legout_pct": 65.0, "size_pct": 50.0, "bo_pct": 0.5, "move_pct": 3.0, "gap_pct": 1.5, "min_lo": 1},
+        "a":  {"max_bases": 3, "base_pct": 55.0, "legin_pct": 45.0, "legout_pct": 50.0, "size_pct": 25.0, "bo_pct": 0.25, "move_pct": 3.0, "gap_pct": 1.0, "min_lo": 1},
+    },
+    "125-Min (125m)": {
+        "kind": "125m", "is_intraday": True, "unit": "Days", "lookback_opts": [90, 180, 365],
+        "within_pct": 2.0, "default_recent_test": "Last 15 Days",
+        "ap": {"max_bases": 2, "base_pct": 40.0, "legin_pct": 65.0, "legout_pct": 65.0, "size_pct": 50.0, "bo_pct": 0.5, "move_pct": 3.5, "gap_pct": 1.5, "min_lo": 1},
+        "a":  {"max_bases": 3, "base_pct": 55.0, "legin_pct": 45.0, "legout_pct": 50.0, "size_pct": 25.0, "bo_pct": 0.25, "move_pct": 3.5, "gap_pct": 1.0, "min_lo": 1},
+    },
+    "Daily (1D)": {
+        "kind": "daily", "is_intraday": False, "unit": "Years", "lookback_opts": [3, 5, 1, 10],
+        "within_pct": 3.0, "default_recent_test": "Last 15 Days",
+        "ap": {"max_bases": 2, "base_pct": 40.0, "legin_pct": 65.0, "legout_pct": 65.0, "size_pct": 50.0, "bo_pct": 1.0, "move_pct": 7.0, "gap_pct": 1.5, "min_lo": 1},
+        "a":  {"max_bases": 3, "base_pct": 55.0, "legin_pct": 45.0, "legout_pct": 50.0, "size_pct": 25.0, "bo_pct": 0.25, "move_pct": 7.0, "gap_pct": 1.0, "min_lo": 1},
+    },
+    "Weekly (1W)": {
+        "kind": "weekly", "is_intraday": False, "unit": "Years", "lookback_opts": [5, 3, 10, 2],
+        "within_pct": 5.0, "default_recent_test": "Last 30 Days",
+        "ap": {"max_bases": 2, "base_pct": 45.0, "legin_pct": 55.0, "legout_pct": 60.0, "size_pct": 40.0, "bo_pct": 2.0, "move_pct": 10.0, "gap_pct": 1.5, "min_lo": 1},
+        "a":  {"max_bases": 3, "base_pct": 55.0, "legin_pct": 40.0, "legout_pct": 48.0, "size_pct": 20.0, "bo_pct": 0.5, "move_pct": 10.0, "gap_pct": 1.0, "min_lo": 1},
+    },
+    "Monthly (1M)": {
+        "kind": "monthly", "is_intraday": False, "unit": "Years", "lookback_opts": [10, 15, 5, 20],
+        "within_pct": 7.0, "default_recent_test": "Last 30 Days",
+        "ap": {"max_bases": 2, "base_pct": 50.0, "legin_pct": 50.0, "legout_pct": 55.0, "size_pct": 35.0, "bo_pct": 1.0, "move_pct": 8.0, "gap_pct": 1.5, "min_lo": 1},
+        "a":  {"max_bases": 3, "base_pct": 60.0, "legin_pct": 38.0, "legout_pct": 45.0, "size_pct": 20.0, "bo_pct": 0.25, "move_pct": 8.0, "gap_pct": 1.0, "min_lo": 1},
+    },
+    "Quarterly (1Q)": {
+        "kind": "quarterly", "is_intraday": False, "unit": "Years", "lookback_opts": [15, 20, 10, 25],
+        "within_pct": 10.0, "default_recent_test": "Last 60 Days",
+        "ap": {"max_bases": 2, "base_pct": 50.0, "legin_pct": 50.0, "legout_pct": 55.0, "size_pct": 35.0, "bo_pct": 1.0, "move_pct": 12.0, "gap_pct": 1.5, "min_lo": 1},
+        "a":  {"max_bases": 3, "base_pct": 60.0, "legin_pct": 38.0, "legout_pct": 45.0, "size_pct": 20.0, "bo_pct": 0.25, "move_pct": 12.0, "gap_pct": 1.0, "min_lo": 1},
+    },
+    "Half-Yearly (6M)": {
+        "kind": "half_yearly", "is_intraday": False, "unit": "Years", "lookback_opts": [20, 25, 15, 10],
+        "within_pct": 12.0, "default_recent_test": "Last 60 Days",
+        "ap": {"max_bases": 2, "base_pct": 50.0, "legin_pct": 50.0, "legout_pct": 55.0, "size_pct": 35.0, "bo_pct": 1.0, "move_pct": 15.0, "gap_pct": 1.5, "min_lo": 1},
+        "a":  {"max_bases": 3, "base_pct": 60.0, "legin_pct": 38.0, "legout_pct": 45.0, "size_pct": 20.0, "bo_pct": 0.25, "move_pct": 15.0, "gap_pct": 1.0, "min_lo": 1},
+    },
+    "Yearly (1Y)": {
+        "kind": "yearly", "is_intraday": False, "unit": "Years", "lookback_opts": [25, 20, 15, 30],
+        "within_pct": 15.0, "default_recent_test": "Last 90 Days",
+        "ap": {"max_bases": 2, "base_pct": 50.0, "legin_pct": 50.0, "legout_pct": 55.0, "size_pct": 35.0, "bo_pct": 1.0, "move_pct": 20.0, "gap_pct": 1.5, "min_lo": 1},
+        "a":  {"max_bases": 3, "base_pct": 60.0, "legin_pct": 38.0, "legout_pct": 45.0, "size_pct": 20.0, "bo_pct": 0.25, "move_pct": 20.0, "gap_pct": 1.0, "min_lo": 1},
+    },
+}
 
 DZ_AGE_OPTIONS = [
     "All Ages",
@@ -1146,24 +1017,25 @@ DZ_AGE_OPTIONS = [
     "More than 1 Year Old",
 ]
 DZ_AGE_MONTH_MAP = {
-    "1 Month Old": 1,
-    "2 Months Old": 2,
-    "3 Months Old": 3,
-    "4 Months Old": 4,
-    "5 Months Old": 5,
-    "6 Months Old": 6,
-    "7 Months Old": 7,
-    "8 Months Old": 8,
-    "9 Months Old": 9,
-    "10 Months Old": 10,
-    "11 Months Old": 11,
-    "1 Year Old (12 Months)": 12,
+    "1 Month Old": 1, "2 Months Old": 2, "3 Months Old": 3, "4 Months Old": 4,
+    "5 Months Old": 5, "6 Months Old": 6, "7 Months Old": 7, "8 Months Old": 8,
+    "9 Months Old": 9, "10 Months Old": 10, "11 Months Old": 11, "1 Year Old (12 Months)": 12,
 }
 DZ_AGE_MODES = [
     "Up to selected age (≤ X mo)",
     "Exact age bucket ((X-1)–X mo)",
     "At least selected age (≥ X mo)",
 ]
+
+RECENT_TEST_WINDOWS = {
+    "Last 5 Days": 5,
+    "Last 10 Days": 10,
+    "Last 15 Days": 15,
+    "Last 30 Days": 30,
+    "Last 60 Days": 60,
+    "Last 90 Days": 90,
+    "All Tested (Intact)": None,
+}
 
 
 def format_zone_age(age_days):
@@ -1177,7 +1049,7 @@ def format_zone_age(age_days):
 
 
 def filter_df_by_zone_age(df, age_choice, age_mode="Up to selected age (≤ X mo)"):
-    """Filters any scanner DataFrame containing `_age_days` by the selected Demand Zone Age option."""
+    """Filters any scanner DataFrame containing `_age_days` by the selected Zone Age option."""
     if df is None or df.empty or age_choice == "All Ages" or "_age_days" not in df.columns:
         return df
     days = pd.to_numeric(df["_age_days"], errors="coerce")
@@ -1189,580 +1061,12 @@ def filter_df_by_zone_age(df, age_choice, age_mode="Up to selected age (≤ X mo
     hi_days = int(round(m * 365.0 / 12.0))
     lo_days = int(round((m - 1) * 365.0 / 12.0))
     if age_mode.startswith("Exact age bucket"):
-        if m == 1:
-            mask = (days >= 0) & (days <= hi_days)
-        else:
-            mask = (days > lo_days) & (days <= hi_days)
+        mask = ((days >= 0) & (days <= hi_days)) if m == 1 else ((days > lo_days) & (days <= hi_days))
     elif age_mode.startswith("At least"):
         mask = days >= hi_days
     else:
         mask = days <= hi_days
     return df[mask].reset_index(drop=True)
-
-
-def detect_live_demand_zones(df, symbol, cmp, min_price=60.0, base_ratio_max=0.40,
-                             leg_ratio_min=0.65, bo_pct=0.01, min_move_pct=7.0,
-                             gap_up_pct=0.015, buffer_pct=0.0025, allow_pause=True,
-                             is_intraday=False):
-    if df is None or len(df) < 5 or pd.isna(cmp) or cmp <= min_price:
-        return []
-
-    special_dates = get_special_session_dates(df, check_start_time=is_intraday)
-    patterns = extract_all_valid_dz_patterns(
-        df, min_price, base_ratio_max, leg_ratio_min, bo_pct,
-        min_move_pct, gap_up_pct, allow_pause, is_intraday,
-        excluded_dates=special_dates
-    )
-    if not patterns:
-        return []
-
-    lows = df['Low'].to_numpy(dtype=float)
-    closes = df['Close'].to_numpy(dtype=float)
-    today_date = get_ist_now().date()
-    surviving = []
-
-    for p in patterns:
-        i = p["first_legout_idx"]
-        proximal, distal = p["proximal"], p["distal"]
-        tripwire = proximal * (1.0 + buffer_pct)
-
-        if i + 1 < len(df):
-            if (closes[i + 1:] < distal).any() or (lows[i + 1:] <= tripwire).any():
-                continue
-        if cmp < distal or cmp <= tripwire:
-            continue
-
-        age_days = max(0, (today_date - p["base_end_ts"].date()).days)
-        surviving.append({
-            "Gfinance ticket": f"NSE:{symbol}",
-            "CMP": round(cmp, 2),
-            "Base date": p["base_date"],
-            "Zone Age": format_zone_age(age_days),
-            "_age_days": age_days,
-            "Proximal": round(proximal, 2),
-            "Distal": round(distal, 2),
-            "Legout candles": p["legout_candles"],
-            "Legout % move": f"{p['pct_move']}%",
-            "Required fall %": round(((cmp - proximal) / cmp) * 100.0, 2)
-        })
-
-    surviving.sort(key=lambda x: x["Required fall %"])
-    return surviving
-
-
-def build_monthly_bars(df_d):
-    """Aggregates daily OHLCV into completed calendar Monthly candles (IST-aware)
-    and returns (df_monthly_closed, df_running_month_daily)."""
-    if df_d is None or df_d.empty:
-        return None, pd.DataFrame()
-    month_key = df_d.index.year * 100 + df_d.index.month
-    grouped = df_d.groupby(month_key).agg({
-        "Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"
-    }).dropna(subset=["Open", "Close"])
-    if grouped.empty:
-        return None, pd.DataFrame()
-    last_dates = df_d.index.to_series().groupby(month_key).max()
-    grouped.index = pd.DatetimeIndex(last_dates.tolist())
-    grouped.index.name = None
-
-    # Exclude the incomplete current running calendar month from pattern formation
-    now_ist = get_ist_now()
-    last_ts = grouped.index[-1]
-    if last_ts.year == now_ist.year and last_ts.month == now_ist.month:
-        grouped = grouped.iloc[:-1]
-
-    if grouped.empty:
-        return None, df_d
-    df_running = df_d[df_d.index > grouped.index[-1]]
-    return grouped, df_running
-
-
-def extract_monthly_demand_zones(df_m, df_running, cmp,
-                                 max_bases=3, base_ratio_max=0.50,
-                                 legin_ratio_min=0.50, legin_size_ratio=0.35,
-                                 legout_ratio_min=0.55, bo_pct=0.01,
-                                 min_move_pct=8.0, allow_pause=True,
-                                 require_untested=True):
-    """Finds valid Monthly Demand Zones (1 to max_bases base candles) and checks
-    both invalidation and untested status across subsequent closed months and the running month."""
-    if df_m is None or len(df_m) < 4:
-        return []
-
-    o = df_m['Open'].to_numpy(dtype=float)
-    h = df_m['High'].to_numpy(dtype=float)
-    l = df_m['Low'].to_numpy(dtype=float)
-    c = df_m['Close'].to_numpy(dtype=float)
-    n = len(df_m)
-
-    rng = h - l
-    rng = np.where(rng == 0, np.nan, rng)
-    with np.errstate(invalid='ignore', divide='ignore'):
-        ratio = np.abs(c - o) / rng
-        is_leg_in = ratio > legin_ratio_min
-        is_base = ratio < base_ratio_max
-        is_lo = (c > o) & (ratio > legout_ratio_min)
-
-    run_lows = df_running['Low'].to_numpy(dtype=float) if (df_running is not None and not df_running.empty) else np.array([], dtype=float)
-    run_closes = df_running['Close'].to_numpy(dtype=float) if (df_running is not None and not df_running.empty) else np.array([], dtype=float)
-
-    zones = []
-    max_b = max(1, min(3, int(max_bases)))
-
-    for i in range(2, n):
-        if not is_lo[i]:
-            continue
-
-        matched_bc = 0
-        for bc in range(1, max_b + 1):
-            legin_idx = i - bc - 1
-            if legin_idx < 0:
-                break
-            if is_leg_in[legin_idx] and all(is_base[i - k] for k in range(1, bc + 1)):
-                matched_bc = bc
-                break
-
-        if matched_bc == 0:
-            continue
-
-        legin_idx = i - matched_bc - 1
-        base_start = i - matched_bc
-        base_end = i - 1
-
-        legin_range = rng[legin_idx]
-        first_lo_range = rng[i]
-        if np.isnan(legin_range) or np.isnan(first_lo_range) or legin_range < legin_size_ratio * first_lo_range:
-            continue
-
-        base_high = float(np.max(h[base_start:i]))
-        if c[i] < base_high * (1.0 + bo_pct):
-            continue
-
-        proximal = float(np.max(np.maximum(o[base_start:i], c[base_start:i])))
-        distal = float(np.min(l[base_start:i]))
-        if proximal <= 0 or distal <= 0 or proximal <= distal:
-            continue
-
-        curr = i
-        total_legouts = 1
-        pause_used = False
-        while curr + 1 < n:
-            if is_lo[curr + 1]:
-                curr += 1
-                total_legouts += 1
-            elif allow_pause and not pause_used and is_base[curr + 1] and (curr + 2 < n) and is_lo[curr + 2]:
-                curr += 2
-                total_legouts += 1
-                pause_used = True
-            else:
-                break
-
-        base_close = c[base_end]
-        pct_move = ((c[curr] - base_close) / base_close) * 100.0
-        if pct_move < min_move_pct:
-            continue
-
-        # Invalidation check: never closed below Monthly Distal after formation
-        post_closes = c[i + 1:] if (i + 1 < n) else np.array([], dtype=float)
-        post_lows = l[i + 1:] if (i + 1 < n) else np.array([], dtype=float)
-        if (post_closes.size > 0 and (post_closes < distal).any()) or (run_closes.size > 0 and (run_closes < distal).any()) or cmp < distal:
-            continue
-
-        # Tested check: touched or dipped into Monthly Proximal after formation
-        was_tested = (
-            (post_lows.size > 0 and (post_lows <= proximal).any())
-            or (run_lows.size > 0 and (run_lows <= proximal).any())
-            or (cmp <= proximal)
-        )
-        if require_untested and was_tested:
-            continue
-
-        if matched_bc == 1:
-            base_label = df_m.index[base_end].strftime('%Y-%b')
-        else:
-            base_label = f"{df_m.index[base_start].strftime('%Y-%b')} to {df_m.index[base_end].strftime('%Y-%b')}"
-
-        zones.append({
-            "m_base_date": base_label,
-            "m_proximal": round(proximal, 2),
-            "m_distal": round(distal, 2),
-            "m_legouts": f"{total_legouts} (incl. pause)" if pause_used else str(total_legouts),
-            "m_move": round(pct_move, 2),
-            "m_status": "Untested" if not was_tested else "Intact (Tapped)"
-        })
-
-    return zones
-
-
-def detect_daily_in_monthly_zones(df_d, symbol, cmp, min_price=60.0,
-                                  d_base_ratio_max=0.40, d_leg_ratio_min=0.65,
-                                  d_bo_pct=0.01, d_min_move_pct=7.0,
-                                  d_gap_up_pct=0.015, d_buffer_pct=0.0025,
-                                  allow_pause=True,
-                                  m_max_bases=3, m_base_ratio_max=0.50,
-                                  m_legin_ratio_min=0.50, m_legin_size_ratio=0.35,
-                                  m_legout_ratio_min=0.55, m_bo_pct=0.01,
-                                  m_min_move_pct=8.0, require_untested_monthly=True,
-                                  max_above_pct=5.0):
-    """Finds untested Daily DZs lying either within a valid Monthly DZ
-    (Monthly Distal <= Daily Distal < Daily Proximal <= Monthly Proximal)
-    or with Daily Proximal up to max_above_pct% above Monthly Proximal."""
-    if df_d is None or len(df_d) < 30 or pd.isna(cmp) or cmp <= min_price:
-        return []
-
-    df_m, df_running = build_monthly_bars(df_d)
-    if df_m is None or len(df_m) < 4:
-        return []
-
-    monthly_zones = extract_monthly_demand_zones(
-        df_m, df_running, cmp,
-        max_bases=m_max_bases, base_ratio_max=m_base_ratio_max,
-        legin_ratio_min=m_legin_ratio_min, legin_size_ratio=m_legin_size_ratio,
-        legout_ratio_min=m_legout_ratio_min, bo_pct=m_bo_pct,
-        min_move_pct=m_min_move_pct, allow_pause=allow_pause,
-        require_untested=require_untested_monthly
-    )
-    if not monthly_zones:
-        return []
-
-    # Extract ALL surviving untested Daily DZs (not truncated to top 2)
-    special_dates = get_special_session_dates(df_d, check_start_time=False)
-    daily_patterns = extract_all_valid_dz_patterns(
-        df_d, min_price, d_base_ratio_max, d_leg_ratio_min, d_bo_pct,
-        d_min_move_pct, d_gap_up_pct, allow_pause, is_intraday=False,
-        excluded_dates=special_dates
-    )
-    if not daily_patterns:
-        return []
-
-    d_lows = df_d['Low'].to_numpy(dtype=float)
-    d_closes = df_d['Close'].to_numpy(dtype=float)
-    n_d = len(df_d)
-
-    confluences = []
-    for dp in daily_patterns:
-        i = dp["first_legout_idx"]
-        d_prox, d_dist = dp["proximal"], dp["distal"]
-        tripwire = d_prox * (1.0 + d_buffer_pct)
-
-        if i + 1 < n_d:
-            if (d_closes[i + 1:] < d_dist).any() or (d_lows[i + 1:] <= tripwire).any():
-                continue
-        if cmp < d_dist or cmp <= tripwire:
-            continue
-
-        # Match this untested Daily DZ against all valid Monthly DZs
-        best_match = None
-        for mz in monthly_zones:
-            m_prox, m_dist = mz["m_proximal"], mz["m_distal"]
-            if d_dist < m_dist:
-                continue  # Daily SL lies below Monthly Distal floor
-            offset_pct = ((d_prox - m_prox) / m_prox) * 100.0
-            if d_prox <= m_prox:
-                align_cat = "Inside Monthly DZ"
-                align_label = "Inside Monthly DZ"
-                rank_key = (0 if mz["m_status"] == "Untested" else 1, 0, abs(offset_pct))
-            elif offset_pct <= max_above_pct:
-                align_cat = "Above Monthly Prox"
-                align_label = f"Above M-Prox (+{offset_pct:.2f}%)"
-                rank_key = (0 if mz["m_status"] == "Untested" else 1, 1, offset_pct)
-            else:
-                continue
-
-            if best_match is None or rank_key < best_match[0]:
-                best_match = (rank_key, mz, align_cat, align_label, offset_pct)
-
-        if best_match is not None:
-            _, mz, align_cat, align_label, offset_pct = best_match
-            req_fall = ((cmp - d_prox) / cmp) * 100.0
-            age_days = max(0, (get_ist_now().date() - dp["base_end_ts"].date()).days)
-            confluences.append({
-                "Gfinance ticket": f"NSE:{symbol}",
-                "CMP": round(cmp, 2),
-                "Alignment": align_label,
-                "_align_cat": align_cat,
-                "Offset vs M-Prox %": round(offset_pct, 2),
-                "Daily Base Date": dp["base_date"],
-                "Zone Age": format_zone_age(age_days),
-                "_age_days": age_days,
-                "Daily Proximal": round(d_prox, 2),
-                "Daily Distal": round(d_dist, 2),
-                "Daily Legout / Move": f"{dp['legout_candles']} / {dp['pct_move']}%",
-                "Monthly Base Date": mz["m_base_date"],
-                "Monthly Proximal": mz["m_proximal"],
-                "Monthly Distal": mz["m_distal"],
-                "Monthly Status": mz["m_status"],
-                "Required fall %": round(req_fall, 2)
-            })
-
-    confluences.sort(key=lambda x: x["Required fall %"])
-    return confluences[:2]
-
-
-def build_weekly_bars(df_d):
-    """Aggregates daily OHLCV into completed calendar NSE Weekly candles (Mon-Sun anchored, IST-aware)
-    and returns (df_weekly_closed, df_running_week_daily)."""
-    if df_d is None or df_d.empty:
-        return None, pd.DataFrame()
-    week_start = df_d.index.normalize() - pd.to_timedelta(df_d.index.weekday, unit="D")
-    grouped = df_d.groupby(week_start).agg({
-        "Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"
-    }).dropna(subset=["Open", "Close"])
-    if grouped.empty:
-        return None, pd.DataFrame()
-    last_dates = df_d.index.to_series().groupby(week_start).max()
-    grouped.index = pd.DatetimeIndex(last_dates.tolist())
-    grouped.index.name = None
-
-    # Exclude the incomplete current running week from Weekly pattern formation
-    now_ist = get_ist_now()
-    curr_week_mon = now_ist.date() - timedelta(days=now_ist.weekday())
-    last_bar_date = grouped.index[-1].date()
-    last_bar_mon = last_bar_date - timedelta(days=last_bar_date.weekday())
-    week_still_running = (
-        (now_ist.weekday() < 4)
-        or (now_ist.weekday() == 4 and (now_ist.hour * 60 + now_ist.minute) < (15 * 60 + 30))
-    )
-    if last_bar_mon == curr_week_mon and week_still_running:
-        grouped = grouped.iloc[:-1]
-
-    if grouped.empty:
-        return None, df_d
-    df_running = df_d[df_d.index > grouped.index[-1]]
-    return grouped, df_running
-
-
-def extract_weekly_demand_zones(df_w, df_running, cmp,
-                                max_bases=2, base_ratio_max=0.45,
-                                legin_ratio_min=0.55, legin_size_ratio=0.40,
-                                legout_ratio_min=0.60, bo_pct=0.02,
-                                min_move_pct=10.0, allow_pause=True,
-                                require_untested=True):
-    """Finds valid Weekly Demand Zones (1 to max_bases base candles) and checks
-    invalidation and untested status across subsequent closed weeks and the running week."""
-    if df_w is None or len(df_w) < 4:
-        return []
-
-    o = df_w['Open'].to_numpy(dtype=float)
-    h = df_w['High'].to_numpy(dtype=float)
-    l = df_w['Low'].to_numpy(dtype=float)
-    c = df_w['Close'].to_numpy(dtype=float)
-    n = len(df_w)
-
-    rng = h - l
-    rng = np.where(rng == 0, np.nan, rng)
-    with np.errstate(invalid='ignore', divide='ignore'):
-        ratio = np.abs(c - o) / rng
-        is_leg_in = ratio > legin_ratio_min
-        is_base = ratio < base_ratio_max
-        is_lo = (c > o) & (ratio > legout_ratio_min)
-
-    run_lows = df_running['Low'].to_numpy(dtype=float) if (df_running is not None and not df_running.empty) else np.array([], dtype=float)
-    run_closes = df_running['Close'].to_numpy(dtype=float) if (df_running is not None and not df_running.empty) else np.array([], dtype=float)
-
-    zones = []
-    max_b = max(1, min(3, int(max_bases)))
-
-    for i in range(2, n):
-        if not is_lo[i]:
-            continue
-
-        matched_bc = 0
-        for bc in range(1, max_b + 1):
-            legin_idx = i - bc - 1
-            if legin_idx < 0:
-                break
-            if is_leg_in[legin_idx] and all(is_base[i - k] for k in range(1, bc + 1)):
-                matched_bc = bc
-                break
-
-        if matched_bc == 0:
-            continue
-
-        legin_idx = i - matched_bc - 1
-        base_start = i - matched_bc
-        base_end = i - 1
-
-        legin_range = rng[legin_idx]
-        first_lo_range = rng[i]
-        if np.isnan(legin_range) or np.isnan(first_lo_range) or legin_range < legin_size_ratio * first_lo_range:
-            continue
-
-        base_high = float(np.max(h[base_start:i]))
-        if c[i] < base_high * (1.0 + bo_pct):
-            continue
-
-        proximal = float(np.max(np.maximum(o[base_start:i], c[base_start:i])))
-        distal = float(np.min(l[base_start:i]))
-        if proximal <= 0 or distal <= 0 or proximal <= distal:
-            continue
-
-        curr = i
-        total_legouts = 1
-        pause_used = False
-        while curr + 1 < n:
-            if is_lo[curr + 1]:
-                curr += 1
-                total_legouts += 1
-            elif allow_pause and not pause_used and is_base[curr + 1] and (curr + 2 < n) and is_lo[curr + 2]:
-                curr += 2
-                total_legouts += 1
-                pause_used = True
-            else:
-                break
-
-        base_close = c[base_end]
-        pct_move = ((c[curr] - base_close) / base_close) * 100.0
-        if pct_move < min_move_pct:
-            continue
-
-        # Invalidation check: never closed below Weekly Distal after formation
-        post_closes = c[i + 1:] if (i + 1 < n) else np.array([], dtype=float)
-        post_lows = l[i + 1:] if (i + 1 < n) else np.array([], dtype=float)
-        if (post_closes.size > 0 and (post_closes < distal).any()) or (run_closes.size > 0 and (run_closes < distal).any()) or cmp < distal:
-            continue
-
-        # Tested check: touched or dipped into Weekly Proximal after formation
-        was_tested = (
-            (post_lows.size > 0 and (post_lows <= proximal).any())
-            or (run_lows.size > 0 and (run_lows <= proximal).any())
-            or (cmp <= proximal)
-        )
-        if require_untested and was_tested:
-            continue
-
-        if matched_bc == 1:
-            base_label = df_w.index[base_end].strftime('%Y-%m-%d')
-        else:
-            base_label = f"{df_w.index[base_start].strftime('%Y-%m-%d')} to {df_w.index[base_end].strftime('%Y-%m-%d')}"
-
-        zones.append({
-            "w_base_date": base_label,
-            "w_proximal": round(proximal, 2),
-            "w_distal": round(distal, 2),
-            "w_legouts": f"{total_legouts} (incl. pause)" if pause_used else str(total_legouts),
-            "w_move": round(pct_move, 2),
-            "w_status": "Untested" if not was_tested else "Intact (Tapped)"
-        })
-
-    return zones
-
-
-def can_ltf_window_reach_weekly_zones(df_d, weekly_zones, ltf_from_dt, max_above_pct=5.0):
-    """Lossless pre-filter: returns False if Daily lows inside the LTF intraday lookback never traded
-    at or below the highest valid Weekly DZ ceiling (max_w_prox * (1 + max_above_pct/100)).
-    Avoids downloading 25m intraday data when confluence is mathematically impossible."""
-    if df_d is None or df_d.empty or not weekly_zones:
-        return False
-    ltf_from_ts = pd.Timestamp(ltf_from_dt.date()).tz_localize(IST)
-    sub_d = df_d[df_d.index >= ltf_from_ts]
-    if sub_d.empty:
-        return False
-    max_ceiling = max(wz["w_proximal"] for wz in weekly_zones) * (1.0 + max_above_pct / 100.0)
-    return float(sub_d["Low"].min()) <= max_ceiling
-
-
-def detect_ltf_in_weekly_zones(df_25, weekly_zones, symbol, cmp,
-                               ltf_list=("75m", "125m"),
-                               min_price=60.0,
-                               ltf_base_ratio_max=0.40, ltf_leg_ratio_min=0.65,
-                               bo_pct_75=0.005, move_pct_75=3.0,
-                               bo_pct_125=0.005, move_pct_125=3.5,
-                               ltf_gap_up_pct=0.015, ltf_buffer_pct=0.0025,
-                               allow_pause=True, max_above_pct=5.0):
-    """Finds untested 75m and/or 125m Demand Zones lying either within a valid Weekly DZ
-    (Weekly Distal <= LTF Distal < LTF Proximal <= Weekly Proximal)
-    or with LTF Proximal up to max_above_pct% above Weekly Proximal."""
-    if df_25 is None or df_25.empty or not weekly_zones or pd.isna(cmp) or cmp <= min_price:
-        return []
-
-    tf_specs = {
-        "75m": (build_75m_bars, bo_pct_75, move_pct_75),
-        "125m": (build_125m_bars, bo_pct_125, move_pct_125),
-    }
-
-    all_confluences = []
-    for tf_label in ltf_list:
-        if tf_label not in tf_specs:
-            continue
-        builder, bo_pct, move_pct = tf_specs[tf_label]
-        df_ltf = builder(df_25)
-        if df_ltf is None or len(df_ltf) < 5:
-            continue
-
-        special_dates = get_special_session_dates(df_ltf, check_start_time=True)
-        ltf_patterns = extract_all_valid_dz_patterns(
-            df_ltf, min_price, ltf_base_ratio_max, ltf_leg_ratio_min, bo_pct,
-            move_pct, ltf_gap_up_pct, allow_pause, is_intraday=True,
-            excluded_dates=special_dates
-        )
-        if not ltf_patterns:
-            continue
-
-        l_lows = df_ltf['Low'].to_numpy(dtype=float)
-        l_closes = df_ltf['Close'].to_numpy(dtype=float)
-        n_l = len(df_ltf)
-
-        tf_hits = []
-        for lp in ltf_patterns:
-            i = lp["first_legout_idx"]
-            l_prox, l_dist = lp["proximal"], lp["distal"]
-            tripwire = l_prox * (1.0 + ltf_buffer_pct)
-
-            if i + 1 < n_l:
-                if (l_closes[i + 1:] < l_dist).any() or (l_lows[i + 1:] <= tripwire).any():
-                    continue
-            if cmp < l_dist or cmp <= tripwire:
-                continue
-
-            best_match = None
-            for wz in weekly_zones:
-                w_prox, w_dist = wz["w_proximal"], wz["w_distal"]
-                if l_dist < w_dist:
-                    continue  # LTF SL lies below Weekly Distal floor
-                offset_pct = ((l_prox - w_prox) / w_prox) * 100.0
-                if l_prox <= w_prox:
-                    align_cat = "Inside Weekly DZ"
-                    align_label = "Inside Weekly DZ"
-                    rank_key = (0 if wz["w_status"] == "Untested" else 1, 0, abs(offset_pct))
-                elif offset_pct <= max_above_pct:
-                    align_cat = "Above Weekly Prox"
-                    align_label = f"Above W-Prox (+{offset_pct:.2f}%)"
-                    rank_key = (0 if wz["w_status"] == "Untested" else 1, 1, offset_pct)
-                else:
-                    continue
-
-                if best_match is None or rank_key < best_match[0]:
-                    best_match = (rank_key, wz, align_cat, align_label, offset_pct)
-
-            if best_match is not None:
-                _, wz, align_cat, align_label, offset_pct = best_match
-                req_fall = ((cmp - l_prox) / cmp) * 100.0
-                age_days = max(0, (get_ist_now().date() - lp["base_end_ts"].date()).days)
-                tf_hits.append({
-                    "Gfinance ticket": f"NSE:{symbol}",
-                    "LTF": tf_label,
-                    "CMP": round(cmp, 2),
-                    "Alignment": align_label,
-                    "_align_cat": align_cat,
-                    "Offset vs W-Prox %": round(offset_pct, 2),
-                    "LTF Base Date": lp["base_date"],
-                    "Zone Age": format_zone_age(age_days),
-                    "_age_days": age_days,
-                    "LTF Proximal": round(l_prox, 2),
-                    "LTF Distal": round(l_dist, 2),
-                    "LTF Legout / Move": f"{lp['legout_candles']} / {lp['pct_move']}%",
-                    "Weekly Base Date": wz["w_base_date"],
-                    "Weekly Proximal": wz["w_proximal"],
-                    "Weekly Distal": wz["w_distal"],
-                    "Weekly Status": wz["w_status"],
-                    "Required fall %": round(req_fall, 2)
-                })
-
-        tf_hits.sort(key=lambda x: x["Required fall %"])
-        all_confluences.extend(tf_hits[:2])
-
-    all_confluences.sort(key=lambda x: x["Required fall %"])
-    return all_confluences
 
 
 def _aggregate_calendar_htf(df_d, key_series, current_key):
@@ -1789,8 +1093,49 @@ def _aggregate_calendar_htf(df_d, key_series, current_key):
     return grouped, df_running
 
 
+def build_weekly_bars(df_d):
+    """Completed calendar NSE Weekly candles (Mon–Sun anchored, IST-aware)."""
+    if df_d is None or df_d.empty:
+        return None, pd.DataFrame()
+    week_start = df_d.index.normalize() - pd.to_timedelta(df_d.index.weekday, unit="D")
+    grouped = df_d.groupby(week_start).agg({
+        "Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"
+    }).dropna(subset=["Open", "Close"])
+    if grouped.empty:
+        return None, pd.DataFrame()
+    last_dates = df_d.index.to_series().groupby(week_start).max()
+    grouped.index = pd.DatetimeIndex(last_dates.tolist())
+    grouped.index.name = None
+
+    now_ist = get_ist_now()
+    curr_week_mon = now_ist.date() - timedelta(days=now_ist.weekday())
+    last_bar_date = grouped.index[-1].date()
+    last_bar_mon = last_bar_date - timedelta(days=last_bar_date.weekday())
+    week_still_running = (
+        (now_ist.weekday() < 4)
+        or (now_ist.weekday() == 4 and (now_ist.hour * 60 + now_ist.minute) < (15 * 60 + 30))
+    )
+    if last_bar_mon == curr_week_mon and week_still_running:
+        grouped = grouped.iloc[:-1]
+
+    if grouped.empty:
+        return None, df_d
+    df_running = df_d[df_d.index > grouped.index[-1]]
+    return grouped, df_running
+
+
+def build_monthly_bars(df_d):
+    """Completed calendar Monthly candles (IST-aware)."""
+    if df_d is None or df_d.empty:
+        return None, pd.DataFrame()
+    now_ist = get_ist_now()
+    m_key = df_d.index.year * 100 + df_d.index.month
+    curr_m = now_ist.year * 100 + now_ist.month
+    return _aggregate_calendar_htf(df_d, m_key, curr_m)
+
+
 def build_quarterly_bars(df_d):
-    """Aggregates daily OHLCV into completed calendar Quarterly candles (Q1–Q4, IST-aware)."""
+    """Completed calendar Quarterly candles (Q1–Q4, IST-aware)."""
     if df_d is None or df_d.empty:
         return None, pd.DataFrame()
     now_ist = get_ist_now()
@@ -1800,7 +1145,7 @@ def build_quarterly_bars(df_d):
 
 
 def build_half_yearly_bars(df_d):
-    """Aggregates daily OHLCV into completed calendar Half-Yearly candles (H1: Jan–Jun, H2: Jul–Dec, IST-aware)."""
+    """Completed calendar Half-Yearly candles (H1: Jan–Jun, H2: Jul–Dec, IST-aware)."""
     if df_d is None or df_d.empty:
         return None, pd.DataFrame()
     now_ist = get_ist_now()
@@ -1810,15 +1155,17 @@ def build_half_yearly_bars(df_d):
 
 
 def build_yearly_bars(df_d):
-    """Aggregates daily OHLCV into completed calendar Yearly candles (Jan–Dec, IST-aware)."""
+    """Completed calendar Yearly candles (Jan–Dec, IST-aware)."""
     if df_d is None or df_d.empty:
         return None, pd.DataFrame()
     now_ist = get_ist_now()
     return _aggregate_calendar_htf(df_d, df_d.index.year, now_ist.year)
 
 
-def _format_htf_period_label(ts, tf_kind):
-    if tf_kind == "weekly":
+def _format_period_label(ts, tf_kind):
+    if tf_kind in ("75m", "125m"):
+        return ts.strftime("%Y-%m-%d %H:%M")
+    if tf_kind in ("daily", "weekly"):
         return ts.strftime("%Y-%m-%d")
     if tf_kind == "monthly":
         return ts.strftime("%Y-%b")
@@ -1829,364 +1176,42 @@ def _format_htf_period_label(ts, tf_kind):
     return f"{ts.year}"
 
 
-def detect_live_htf_demand_zones(df_d, symbol, cmp, tf_kind="weekly",
-                                 min_price=60.0, max_bases=2,
-                                 base_ratio_max=0.45, legin_ratio_min=0.55,
-                                 legin_size_ratio=0.40, legout_ratio_min=0.60,
-                                 bo_pct=0.02, min_move_pct=10.0, min_legouts=1,
-                                 buffer_pct=0.0025, allow_pause=True,
-                                 require_untested=True):
-    """Unified live HTF Demand Zone detector for Weekly, Monthly, Quarterly, Half-Yearly, and Yearly charts.
-    Builds completed HTF candles from daily data, validates invalidation & test status across subsequent
-    closed HTF bars + running-period daily candles + live CMP, and returns ALL surviving zones with Age."""
-    if df_d is None or len(df_d) < 15 or pd.isna(cmp) or cmp <= min_price:
-        return []
-
-    builders = {
-        "weekly": build_weekly_bars,
-        "monthly": build_monthly_bars,
-        "quarterly": build_quarterly_bars,
-        "half_yearly": build_half_yearly_bars,
-        "yearly": build_yearly_bars,
-    }
-    builder = builders.get(tf_kind)
-    if builder is None:
-        return []
-
-    df_htf, df_running = builder(df_d)
-    if df_htf is None or len(df_htf) < 4:
-        return []
-
-    o = df_htf['Open'].to_numpy(dtype=float)
-    h = df_htf['High'].to_numpy(dtype=float)
-    l = df_htf['Low'].to_numpy(dtype=float)
-    c = df_htf['Close'].to_numpy(dtype=float)
-    n = len(df_htf)
-
-    rng = h - l
-    rng = np.where(rng == 0, np.nan, rng)
-    with np.errstate(invalid='ignore', divide='ignore'):
-        ratio = np.abs(c - o) / rng
-        is_leg_in = ratio > legin_ratio_min
-        is_base = ratio < base_ratio_max
-        is_lo = (c > o) & (ratio > legout_ratio_min)
-
-    run_lows = df_running['Low'].to_numpy(dtype=float) if (df_running is not None and not df_running.empty) else np.array([], dtype=float)
-    run_closes = df_running['Close'].to_numpy(dtype=float) if (df_running is not None and not df_running.empty) else np.array([], dtype=float)
-
-    today_date = get_ist_now().date()
-    max_b = max(1, min(3, int(max_bases)))
-    min_lo = max(1, int(min_legouts))
-    surviving = []
-
-    for i in range(2, n):
-        if not is_lo[i]:
-            continue
-
-        matched_bc = 0
-        for bc in range(1, max_b + 1):
-            legin_idx = i - bc - 1
-            if legin_idx < 0:
-                break
-            if is_leg_in[legin_idx] and all(is_base[i - k] for k in range(1, bc + 1)):
-                matched_bc = bc
-                break
-        if matched_bc == 0:
-            continue
-
-        legin_idx = i - matched_bc - 1
-        base_start = i - matched_bc
-        base_end = i - 1
-
-        legin_range = rng[legin_idx]
-        first_lo_range = rng[i]
-        if np.isnan(legin_range) or np.isnan(first_lo_range) or legin_range < legin_size_ratio * first_lo_range:
-            continue
-
-        base_high = float(np.max(h[base_start:i]))
-        if c[i] < base_high * (1.0 + bo_pct):
-            continue
-
-        proximal = float(np.max(np.maximum(o[base_start:i], c[base_start:i])))
-        distal = float(np.min(l[base_start:i]))
-        if proximal <= min_price or distal <= min_price or proximal <= distal:
-            continue
-
-        curr = i
-        total_legouts = 1
-        pause_used = False
-        while curr + 1 < n:
-            if is_lo[curr + 1]:
-                curr += 1
-                total_legouts += 1
-            elif allow_pause and not pause_used and is_base[curr + 1] and (curr + 2 < n) and is_lo[curr + 2]:
-                curr += 2
-                total_legouts += 1
-                pause_used = True
-            else:
-                break
-
-        if total_legouts < min_lo:
-            continue
-
-        base_close = c[base_end]
-        pct_move = ((c[curr] - base_close) / base_close) * 100.0
-        if pct_move < min_move_pct:
-            continue
-
-        tripwire = proximal * (1.0 + buffer_pct)
-        post_closes = c[i + 1:] if (i + 1 < n) else np.array([], dtype=float)
-        post_lows = l[i + 1:] if (i + 1 < n) else np.array([], dtype=float)
-
-        # Invalidation check: never closed below Distal after formation
-        if (post_closes.size > 0 and (post_closes < distal).any()) or (run_closes.size > 0 and (run_closes < distal).any()) or cmp < distal:
-            continue
-
-        # Tested check: touched or dipped into Proximal (+buffer) after formation
-        was_tested = (
-            (post_lows.size > 0 and (post_lows <= tripwire).any())
-            or (run_lows.size > 0 and (run_lows <= tripwire).any())
-            or (cmp <= tripwire)
-        )
-        if require_untested and was_tested:
-            continue
-
-        if matched_bc == 1:
-            base_label = _format_htf_period_label(df_htf.index[base_end], tf_kind)
-        else:
-            s_lbl = _format_htf_period_label(df_htf.index[base_start], tf_kind)
-            e_lbl = _format_htf_period_label(df_htf.index[base_end], tf_kind)
-            base_label = f"{s_lbl} to {e_lbl}"
-
-        age_days = max(0, (today_date - df_htf.index[base_end].date()).days)
-        legout_label = f"{total_legouts} (incl. pause)" if pause_used else str(total_legouts)
-
-        surviving.append({
-            "Gfinance ticket": f"NSE:{symbol}",
-            "CMP": round(cmp, 2),
-            "Base date": base_label,
-            "Zone Age": format_zone_age(age_days),
-            "_age_days": age_days,
-            "Proximal": round(proximal, 2),
-            "Distal": round(distal, 2),
-            "Legout candles": legout_label,
-            "Legout % move": f"{round(pct_move, 2)}%",
-            "Status": "Untested" if not was_tested else "Intact (Tapped)",
-            "Required fall %": round(((cmp - proximal) / cmp) * 100.0, 2)
-        })
-
-    surviving.sort(key=lambda x: x["Required fall %"])
-    return surviving
-
-
-# -------------------------------------------------------------
-# 4. DEMAND ZONE BACKTESTER (125m, Daily, Weekly, Monthly + Custom DZ Settings + Entry Age + RSI)
-# -------------------------------------------------------------
-RSI_CONDITION_OPTIONS = ["> 70", "> 60", "> 50", "> 40", "< 50", "< 40", "< 30"]
-SHORT_RSI_CONDITION_OPTIONS = ["< 30", "< 40", "< 50", "< 60", "> 50", "> 60", "> 70"]
-BT_TRADE_DIRECTIONS = [
-    "Long Only (Demand Zones)",
-    "Short Only (Supply Zones)",
-    "Both Long & Short (DZ & SZ)",
-]
-BT_TIMEFRAMES = ["125-Min (125m)", "Daily (1D)", "Weekly (1W)", "Monthly (1M)"]
-BT_TF_DEFAULTS = {
-    "125-Min (125m)": {
-        "max_bases": 2, "base_pct": 40.0, "legin_pct": 65.0, "legout_pct": 65.0,
-        "size_ratio_pct": 50.0, "bo_pct": 0.5, "move_pct": 3.5, "min_legouts": 1,
-        "gap_up_pct": 1.5, "buffer_pct": 0.25, "sl_buf_pct": 1.0,
-        "lookback_opts": [180, 365, 90], "lookback_unit": "Days",
-        "default_range_days": 30, "default_exit_idx": 2, "default_intraday_drill": True
-    },
-    "Daily (1D)": {
-        "max_bases": 2, "base_pct": 40.0, "legin_pct": 65.0, "legout_pct": 65.0,
-        "size_ratio_pct": 50.0, "bo_pct": 1.0, "move_pct": 7.0, "min_legouts": 1,
-        "gap_up_pct": 1.5, "buffer_pct": 0.25, "sl_buf_pct": 1.0,
-        "lookback_opts": [3, 5, 2, 10], "lookback_unit": "Years",
-        "default_range_days": 90, "default_exit_idx": 1, "default_intraday_drill": False
-    },
-    "Weekly (1W)": {
-        "max_bases": 2, "base_pct": 45.0, "legin_pct": 55.0, "legout_pct": 60.0,
-        "size_ratio_pct": 40.0, "bo_pct": 2.0, "move_pct": 10.0, "min_legouts": 1,
-        "gap_up_pct": 1.5, "buffer_pct": 0.25, "sl_buf_pct": 1.0,
-        "lookback_opts": [5, 10, 3, 15], "lookback_unit": "Years",
-        "default_range_days": 180, "default_exit_idx": 1, "default_intraday_drill": False
-    },
-    "Monthly (1M)": {
-        "max_bases": 3, "base_pct": 50.0, "legin_pct": 50.0, "legout_pct": 55.0,
-        "size_ratio_pct": 35.0, "bo_pct": 1.0, "move_pct": 8.0, "min_legouts": 1,
-        "gap_up_pct": 1.5, "buffer_pct": 0.25, "sl_buf_pct": 1.0,
-        "lookback_opts": [10, 15, 5, 20], "lookback_unit": "Years",
-        "default_range_days": 365, "default_exit_idx": 2, "default_intraday_drill": False
-    },
-}
-
-
-def _first_true(mask, start=0):
-    if start < 0 or start >= len(mask):
-        return -1
-    k = int(mask[start:].argmax())
-    return start + k if mask[start + k] else -1
-
-
-def _scan_exit(lows, highs, sl, tp, s, e, skip_first_tp=False):
-    """First bar in [s, e) hitting SL (checked first on a tie) or TP. Returns ('SL'|'TP'|None, index)."""
-    if s >= e:
-        return None, -1
-    hit_sl = lows[s:e] <= sl
-    hit_tp = highs[s:e] >= tp
-    if skip_first_tp:
-        hit_tp[0] = False
-    both = hit_sl | hit_tp
-    if not both.any():
-        return None, -1
-    k = int(both.argmax())
-    return ("SL" if hit_sl[k] else "TP"), s + k
-
-
-def _parse_hhmm(hhmm_str, default_hm):
-    if not hhmm_str or hhmm_str == "No Cutoff":
-        return None
-    try:
-        tok = str(hhmm_str).split()[0]
-        h, m = tok.split(":")
-        return int(h) * 60 + int(m)
-    except Exception:
-        return default_hm
-
-
-def _fmt_rr(val):
-    v = float(val)
-    return f"1:{int(v)}" if abs(v - round(v)) < 1e-6 else f"1:{v:.2f}".rstrip("0").rstrip(".")
-
-
-def matches_zone_age(age_days, age_choice, age_mode="Up to selected age (≤ X mo)"):
-    """Scalar age check matching DZ_AGE_OPTIONS & DZ_AGE_MODES strictly at the time of entry."""
-    if age_choice == "All Ages":
-        return True
-    if age_choice == "More than 1 Year Old":
-        return age_days > 365
-    m = DZ_AGE_MONTH_MAP.get(age_choice)
-    if m is None:
-        return True
-    hi_days = int(round(m * 365.0 / 12.0))
-    lo_days = int(round((m - 1) * 365.0 / 12.0))
-    if age_mode.startswith("Exact age bucket"):
-        return (0 <= age_days <= hi_days) if m == 1 else (lo_days < age_days <= hi_days)
-    if age_mode.startswith("At least"):
-        return age_days >= hi_days
-    return age_days <= hi_days
-
-
-def compute_wilder_rsi(closes, period=14):
-    """Wilder's RMA-smoothed RSI (matches TradingView ta.rsi(close, period))."""
-    c = np.asarray(closes, dtype=float)
+def _extract_patterns_for_grade(o, h, l, c, rng, ratio, prev_close, idx,
+                                tf_kind, side, min_price, rules,
+                                allow_pause=True, excluded_dates=None):
+    """Extracts candidate Demand (side='long') or Supply (side='short') zones for a given rule set.
+    Returns dict keyed by first_legout_idx -> pattern dict so A+ cleanly overrides A without duplicates."""
     n = len(c)
-    p = max(2, int(period))
-    rsi = np.full(n, np.nan, dtype=float)
-    if n <= p:
-        return rsi
-    diff = np.diff(c)
-    gains = np.where(diff > 0.0, diff, 0.0)
-    losses = np.where(diff < 0.0, -diff, 0.0)
-
-    avg_gain = float(np.mean(gains[:p]))
-    avg_loss = float(np.mean(losses[:p]))
-    if avg_loss == 0.0:
-        rsi[p] = 100.0 if avg_gain > 0.0 else 50.0
-    else:
-        rs = avg_gain / avg_loss
-        rsi[p] = 100.0 - (100.0 / (1.0 + rs))
-
-    for idx in range(p, n - 1):
-        avg_gain = (avg_gain * (p - 1) + gains[idx]) / p
-        avg_loss = (avg_loss * (p - 1) + losses[idx]) / p
-        if avg_loss == 0.0:
-            rsi[idx + 1] = 100.0 if avg_gain > 0.0 else 50.0
-        else:
-            rs = avg_gain / avg_loss
-            rsi[idx + 1] = 100.0 - (100.0 / (1.0 + rs))
-    return rsi
-
-
-def matches_rsi_condition(rsi_val, cond_str):
-    """Evaluates dropdown RSI conditions like '> 70', '> 60', '> 50', '< 40', etc."""
-    if rsi_val is None or np.isnan(rsi_val):
-        return False
-    parts = str(cond_str).strip().split()
-    if len(parts) != 2:
-        return True
-    op, thr = parts[0], float(parts[1])
-    if op == ">":
-        return rsi_val > thr
-    if op == ">=":
-        return rsi_val >= thr
-    if op == "<":
-        return rsi_val < thr
-    if op == "<=":
-        return rsi_val <= thr
-    return True
-
-
-def _lookup_prior_rsi(rsi_index, rsi_vals, trigger_ts, match_by_date=True):
-    """Zero look-ahead RSI lookup: returns RSI of the most recently completed bar strictly before entry."""
-    if rsi_index is None or rsi_vals is None or len(rsi_vals) == 0:
-        return np.nan
-    if match_by_date:
-        trig_date = trigger_ts.date()
-        # Compare dates strictly prior to entry date
-        pos = int(np.searchsorted(rsi_index, trig_date, side="left")) - 1
-    else:
-        pos = int(rsi_index.searchsorted(trigger_ts, side="left")) - 1
-    if pos < 0:
-        return np.nan
-    val = float(rsi_vals[pos])
-    return val if not np.isnan(val) else np.nan
-
-
-def extract_backtest_zones(df, min_price=60.0, max_bases=2,
-                           base_ratio_max=0.40, legin_ratio_min=0.65,
-                           legout_ratio_min=0.65, legin_size_ratio=0.50,
-                           bo_pct=0.01, min_move_pct=7.0, min_legouts=1,
-                           gap_up_pct=0.015, allow_pause=True,
-                           date_fmt="%Y-%m-%d", side="long",
-                           excluded_dates=None):
-    """Unified vectorized Demand Zone (side='long') / Supply Zone (side='short') extractor for
-    125m, Daily, Weekly, and Monthly backtesting with full user-defined DZ settings."""
-    if df is None or len(df) < 4:
-        return []
+    if n < 4:
+        return {}
     short = (side == "short")
 
-    o = df['Open'].to_numpy(dtype=float)
-    h = df['High'].to_numpy(dtype=float)
-    l = df['Low'].to_numpy(dtype=float)
-    c = df['Close'].to_numpy(dtype=float)
-    n = len(df)
+    max_b = max(1, min(5, int(rules["max_bases"])))
+    base_max = float(rules["base_pct"]) / 100.0
+    legin_min = float(rules["legin_pct"]) / 100.0
+    legout_min = float(rules["legout_pct"]) / 100.0
+    size_min = float(rules["size_pct"]) / 100.0
+    bo_pct = float(rules["bo_pct"]) / 100.0
+    min_move = float(rules["move_pct"])
+    gap_pct = float(rules["gap_pct"]) / 100.0
+    min_lo = max(1, int(rules.get("min_lo", 1)))
 
-    rng = h - l
-    rng = np.where(rng == 0, np.nan, rng)
     with np.errstate(invalid='ignore', divide='ignore'):
-        ratio = np.abs(c - o) / rng
-        prev_close = np.empty(n)
-        prev_close[0] = np.nan
-        prev_close[1:] = c[:-1]
-        is_leg_in = ratio > legin_ratio_min
-        is_base = ratio < base_ratio_max
+        is_leg_in = ratio > legin_min
+        is_base = ratio < base_max
         is_dir = (c < o) if short else (c > o)
-        std_lo = is_dir & (ratio > legout_ratio_min)
-        if gap_up_pct > 0:
+        std_lo = is_dir & (ratio > legout_min)
+        if gap_pct > 0:
             if short:
-                gap_lo = is_dir & ~np.isnan(prev_close) & (o <= prev_close * (1.0 - gap_up_pct))
+                gap_lo = is_dir & ~np.isnan(prev_close) & (o <= prev_close * (1.0 - gap_pct))
             else:
-                gap_lo = is_dir & ~np.isnan(prev_close) & (o >= prev_close * (1.0 + gap_up_pct))
+                gap_lo = is_dir & ~np.isnan(prev_close) & (o >= prev_close * (1.0 + gap_pct))
         else:
             gap_lo = np.zeros(n, dtype=bool)
     is_lo = std_lo | gap_lo
 
-    max_b = max(1, min(3, int(max_bases)))
-    min_lo = max(1, int(min_legouts))
-    bar_dates = df.index.date if excluded_dates else None
-    patterns = []
+    bar_dates = idx.date if excluded_dates else None
+    found = {}
 
     for i in range(2, n):
         if not is_lo[i]:
@@ -2214,10 +1239,10 @@ def extract_backtest_zones(df, min_price=60.0, max_bases=2,
         base_close = c[base_end]
         is_gap_first = bool(gap_lo[i])
         legin_range = rng[legin_idx]
-        effective_lo_range = (
+        eff_lo_range = (
             max(h[i], base_close) - min(l[i], base_close) if is_gap_first else rng[i]
         )
-        if np.isnan(legin_range) or np.isnan(effective_lo_range) or legin_range < legin_size_ratio * effective_lo_range:
+        if np.isnan(legin_range) or np.isnan(eff_lo_range) or legin_range < size_min * eff_lo_range:
             continue
 
         if short:
@@ -2260,7 +1285,7 @@ def extract_backtest_zones(df, min_price=60.0, max_bases=2,
             continue
 
         pct_move = (((base_close - c[curr]) if short else (c[curr] - base_close)) / base_close) * 100.0
-        if pct_move < min_move_pct:
+        if pct_move < min_move:
             continue
 
         tags = []
@@ -2271,608 +1296,325 @@ def extract_backtest_zones(df, min_price=60.0, max_bases=2,
         legout_label = f"{total_legouts} ({', '.join(tags)})" if tags else str(total_legouts)
 
         if matched_bc == 1:
-            base_date_str = df.index[base_end].strftime(date_fmt)
+            base_label = _format_period_label(idx[base_end], tf_kind)
         else:
-            base_date_str = f"{df.index[base_start].strftime(date_fmt)} to {df.index[base_end].strftime(date_fmt)}"
+            s_lbl = _format_period_label(idx[base_start], tf_kind)
+            e_lbl = _format_period_label(idx[base_end], tf_kind)
+            base_label = f"{s_lbl} to {e_lbl}"
 
-        patterns.append({
+        # Track actual metrics for transparent Grade A explanation
+        max_base_body = float(np.nanmax(ratio[base_start:i])) * 100.0
+        legin_body_val = float(ratio[legin_idx]) * 100.0
+        legout_body_val = float(ratio[i]) * 100.0
+        size_ratio_val = (legin_range / eff_lo_range) * 100.0 if eff_lo_range > 0 else 100.0
+        bo_actual_pct = (
+            ((base_edge - c[i]) / base_edge) * 100.0 if short
+            else ((c[i] - base_edge) / base_edge) * 100.0
+        )
+
+        found[i] = {
             "first_legout_idx": i,
             "last_legout_idx": curr,
-            "base_end_ts": df.index[base_end],
-            "confirmed_ts": df.index[curr],
-            "base_date": base_date_str,
-            "proximal": round(proximal, 2),
-            "distal": round(distal, 2),
+            "base_count": matched_bc,
+            "base_end_ts": idx[base_end],
+            "first_legout_ts": idx[i],
+            "base_date": base_label,
+            "proximal": float(proximal),
+            "distal": float(distal),
             "legout_candles": legout_label,
             "pct_move": round(pct_move, 2),
-            "side": side
-        })
+            "max_base_body": max_base_body,
+            "legin_body": legin_body_val,
+            "legout_body": legout_body_val,
+            "size_ratio": size_ratio_val,
+            "bo_actual": bo_actual_pct,
+            "is_gap_first": is_gap_first,
+        }
 
-    return patterns
+    return found
 
 
-def backtest_dz_symbol(symbol, sid, access_token, timeframe,
-                       entry_start_dt, entry_end_dt,
-                       # Step 1: Desired DZ / SZ settings
-                       min_price=60.0, lookback_val=3, max_bases=2,
-                       base_ratio_max=0.40, legin_ratio_min=0.65, legout_ratio_min=0.65,
-                       legin_size_ratio=0.50, bo_pct=0.01, min_move_pct=7.0, min_legouts=1,
-                       gap_up_pct=0.015, buffer_pct=0.0025, allow_pause=True,
-                       # Step 2A: Trade Direction & Long (Demand Zone) Filters
-                       trade_direction="Long Only (Demand Zones)",
-                       age_choice="All Ages", age_mode="Up to selected age (≤ X mo)",
-                       rsi_enabled=False, rsi_condition="> 60",
-                       rsi_tf_choice="Same as Backtest TF", rsi_period=14,
-                       # Step 2B: Dedicated Short (Supply Zone) Filters
-                       short_age_choice="Same as Long", short_age_mode="Up to selected age (≤ X mo)",
-                       short_rsi_enabled=False, short_rsi_condition="< 40",
-                       short_rsi_tf_choice="Same as Backtest TF", short_rsi_period=14,
-                       # Step 3: Risk, Exit & Execution Rules
-                       risk_per_trade=5000, exit_strategy_choice="1:2 Target",
-                       custom_rr=3.0, zone_width_thr_pct=2.0, sl_buffer_pct=0.01,
-                       include_shorts=False, use_intraday_drilldown=False,
-                       no_overlapping_trades=True, exclude_special_sessions=True,
-                       entry_before_1230=False, eod_square_off_str="15:15",
-                       latest_eod_entry_str="14:45", deduct_charges=True, slippage_pct=0.0):
-    """Chronological Demand & Supply Zone backtester for 125m, Daily, Weekly, and Monthly timeframes
-    with user-defined zone anatomy, entry-time Zone Age filters, and independent Long & Short Wilder RSI filters."""
-    any_api_call = False
-    now_dt = get_ist_now()
+def _describe_grade_a_reason(p, ap_rules):
+    """Builds a concise tag explaining why a Grade A zone didn't meet strict A+ criteria."""
+    reasons = []
+    if p["base_count"] > int(ap_rules["max_bases"]):
+        reasons.append(f"{p['base_count']} bases")
+    if p["max_base_body"] >= float(ap_rules["base_pct"]):
+        reasons.append("wider base body")
+    if p["legin_body"] <= float(ap_rules["legin_pct"]):
+        reasons.append("relaxed leg-in")
+    if (not p["is_gap_first"]) and p["legout_body"] <= float(ap_rules["legout_pct"]):
+        reasons.append("relaxed leg-out")
+    if p["size_ratio"] < float(ap_rules["size_pct"]):
+        reasons.append("smaller leg-in")
+    if p["bo_actual"] < float(ap_rules["bo_pct"]):
+        reasons.append("tighter BO")
+    return ", ".join(reasons[:2]) if reasons else "relaxed sharp-move"
 
-    is_125m = (timeframe == "125-Min (125m)")
-    is_daily = (timeframe == "Daily (1D)")
-    is_weekly = (timeframe == "Weekly (1W)")
-    is_monthly = (timeframe == "Monthly (1M)")
 
-    # Resolve active trade sides
-    if trade_direction == "Short Only (Supply Zones)":
-        sides = ["short"]
-    elif trade_direction == "Both Long & Short (DZ & SZ)" or include_shorts:
-        sides = ["long", "short"]
+def detect_live_zones(df_primary, symbol, cmp, tf_kind, side,
+                      min_price, ap_rules, a_rules,
+                      include_grade_a=True, buffer_pct=0.0025,
+                      allow_pause=True, strict_wick_break=False):
+    """Unified live scanner returning (untested_rows, tested_rows) for both Demand & Supply Zones
+    across all 8 timeframes (75m, 125m, Daily, Weekly, Monthly, Quarterly, Half-Yearly, Yearly),
+    grading every intact zone as A+ (strict) or A (relaxed sharp-move)."""
+    if df_primary is None or df_primary.empty or pd.isna(cmp) or cmp <= min_price:
+        return [], []
+
+    is_short = (side == "short")
+    is_intraday = tf_kind in ("75m", "125m")
+    is_htf = tf_kind in ("weekly", "monthly", "quarterly", "half_yearly", "yearly")
+
+    df_d_ref = None
+    df_running = pd.DataFrame()
+    if is_htf:
+        df_d_ref = df_primary
+        htf_builders = {
+            "weekly": build_weekly_bars,
+            "monthly": build_monthly_bars,
+            "quarterly": build_quarterly_bars,
+            "half_yearly": build_half_yearly_bars,
+            "yearly": build_yearly_bars,
+        }
+        df_tf, df_running = htf_builders[tf_kind](df_primary)
     else:
-        sides = ["long"]
-    has_long = "long" in sides
-    has_short = "short" in sides
+        df_tf = df_primary
 
-    eff_long_rsi_tf = timeframe if rsi_tf_choice == "Same as Backtest TF" else rsi_tf_choice
-    eff_short_rsi_tf = timeframe if short_rsi_tf_choice == "Same as Backtest TF" else short_rsi_tf_choice
-    long_rsi_p = max(2, int(rsi_period))
-    short_rsi_p = max(2, int(short_rsi_period))
+    if df_tf is None or len(df_tf) < 4:
+        return [], []
 
-    # Determine extra daily history needed if any active side requests higher-TF RSI
-    active_rsi_tfs = []
-    if has_long:
-        active_rsi_tfs.append((rsi_enabled, eff_long_rsi_tf, rsi_tf_choice))
-    if has_short:
-        active_rsi_tfs.append((short_rsi_enabled, eff_short_rsi_tf, short_rsi_tf_choice))
-
-    # 1. Fetch primary price series (and build zone-formation DataFrame `df_zone` + execution DataFrame `df_exec`)
-    df_d = None
-    if is_125m:
-        hist_start = entry_start_dt - timedelta(days=int(lookback_val))
-        df_zone, called_tf = fetch_dhan_125m_incremental(sid, access_token, hist_start, now_dt)
-        any_api_call = any_api_call or bool(called_tf)
-        if df_zone is None or len(df_zone) < 5:
-            return [], any_api_call
-        df_exec = df_zone
-        exec_is_intra = True
-        zone_date_fmt = "%Y-%m-%d %H:%M"
-
-        # Fetch daily bars if either Long or Short RSI uses Daily/Weekly/Monthly
-        rsi_extra_days = 0
-        for en, etf, raw_tf in active_rsi_tfs:
-            if en and raw_tf != "Same as Backtest TF":
-                need_d = 1200 if etf == "Monthly (1M)" else (450 if etf == "Weekly (1W)" else 150)
-                rsi_extra_days = max(rsi_extra_days, need_d)
-        if rsi_extra_days > 0:
-            df_d, called_d = fetch_dhan_daily_incremental(
-                sid, access_token, entry_start_dt - timedelta(days=rsi_extra_days), now_dt
-            )
-            any_api_call = any_api_call or bool(called_d)
-    else:
-        min_years = int(lookback_val)
-        for en, etf, _ in active_rsi_tfs:
-            if en and etf == "Monthly (1M)":
-                min_years = max(min_years, 3)
-        hist_start = max(datetime(1995, 1, 1), entry_start_dt - timedelta(days=int(min_years * 365 + 45)))
-        df_d, called_d = fetch_dhan_daily_incremental(sid, access_token, hist_start, now_dt)
-        any_api_call = any_api_call or bool(called_d)
-        if df_d is None or len(df_d) < 5:
-            return [], any_api_call
-
-        df_exec = df_d
-        exec_is_intra = False
-        if is_daily:
-            df_zone = df_d
-            zone_date_fmt = "%Y-%m-%d"
-        elif is_weekly:
-            df_zone, _ = build_weekly_bars(df_d)
-            zone_date_fmt = "%Y-%m-%d"
-        else:
-            df_zone, _ = build_monthly_bars(df_d)
-            zone_date_fmt = "%Y-%b"
-
-        if df_zone is None or len(df_zone) < 4:
-            return [], any_api_call
-
-    # 2. Extract Demand Zones (long) and/or Supply Zones (short) using user's exact settings
-    zone_special_dates = (
-        get_special_session_dates(df_zone, check_start_time=is_125m)
-        if (exclude_special_sessions and (is_125m or is_daily)) else set()
-    )
-    exec_special_dates = (
-        get_special_session_dates(df_exec, check_start_time=exec_is_intra)
-        if exclude_special_sessions else set()
+    special_dates = (
+        get_special_session_dates(df_tf, check_start_time=is_intraday)
+        if not is_htf else set()
     )
 
-    all_patterns = []
-    for sd in sides:
-        all_patterns.extend(extract_backtest_zones(
-            df_zone, min_price=min_price, max_bases=max_bases,
-            base_ratio_max=base_ratio_max, legin_ratio_min=legin_ratio_min,
-            legout_ratio_min=legout_ratio_min, legin_size_ratio=legin_size_ratio,
-            bo_pct=bo_pct, min_move_pct=min_move_pct, min_legouts=min_legouts,
-            gap_up_pct=gap_up_pct, allow_pause=allow_pause,
-            date_fmt=zone_date_fmt, side=sd, excluded_dates=zone_special_dates
-        ))
-    if not all_patterns:
-        return [], any_api_call
+    o = df_tf['Open'].to_numpy(dtype=float)
+    h = df_tf['High'].to_numpy(dtype=float)
+    l = df_tf['Low'].to_numpy(dtype=float)
+    c = df_tf['Close'].to_numpy(dtype=float)
+    n = len(df_tf)
+    idx = df_tf.index
 
-    # 3. Precompute Wilder RSI series (zero look-ahead) for each unique (RSI TF, Period) needed
-    _rsi_cache = {}
-    _df_rw_cached = None
-    _df_rm_cached = None
+    rng = h - l
+    rng = np.where(rng == 0, np.nan, rng)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        ratio = np.abs(c - o) / rng
+    prev_close = np.empty(n)
+    prev_close[0] = np.nan
+    prev_close[1:] = c[:-1]
 
-    def _get_rsi_bundle(eff_tf, period_val):
-        nonlocal _df_rw_cached, _df_rm_cached
-        k = (eff_tf, period_val)
-        if k in _rsi_cache:
-            return _rsi_cache[k]
-        r_idx, r_vals, by_date = None, None, True
-        if eff_tf == "125-Min (125m)" and is_125m:
-            r_vals = compute_wilder_rsi(df_zone['Close'].to_numpy(dtype=float), period=period_val)
-            r_idx = df_zone.index
-            by_date = False
-        elif eff_tf == "Daily (1D)" and df_d is not None and not df_d.empty:
-            r_vals = compute_wilder_rsi(df_d['Close'].to_numpy(dtype=float), period=period_val)
-            r_idx = df_d.index.date
-            by_date = True
-        elif eff_tf == "Weekly (1W)" and df_d is not None and not df_d.empty:
-            if _df_rw_cached is None:
-                _df_rw_cached, _ = build_weekly_bars(df_d)
-            if _df_rw_cached is not None and len(_df_rw_cached) > period_val:
-                r_vals = compute_wilder_rsi(_df_rw_cached['Close'].to_numpy(dtype=float), period=period_val)
-                r_idx = _df_rw_cached.index.date
-                by_date = True
-        elif eff_tf == "Monthly (1M)" and df_d is not None and not df_d.empty:
-            if _df_rm_cached is None:
-                _df_rm_cached, _ = build_monthly_bars(df_d)
-            if _df_rm_cached is not None and len(_df_rm_cached) > period_val:
-                r_vals = compute_wilder_rsi(_df_rm_cached['Close'].to_numpy(dtype=float), period=period_val)
-                r_idx = _df_rm_cached.index.date
-                by_date = True
-        _rsi_cache[k] = (r_idx, r_vals, by_date)
-        return _rsi_cache[k]
+    # 1. Extract A+ (strict) patterns first, then Grade A (relaxed sharp-move) without duplicating A+ indices
+    ap_map = _extract_patterns_for_grade(
+        o, h, l, c, rng, ratio, prev_close, idx,
+        tf_kind, side, min_price, ap_rules,
+        allow_pause=allow_pause, excluded_dates=special_dates
+    )
+    candidates = []
+    for k, pat in ap_map.items():
+        pat["grade"] = "A+"
+        pat["grade_note"] = "Strict A+"
+        candidates.append(pat)
 
-    long_rsi_spec = (eff_long_rsi_tf, long_rsi_p)
-    short_rsi_spec = (eff_short_rsi_tf, short_rsi_p)
-    split_rsi_specs = (has_long and has_short and (long_rsi_spec != short_rsi_spec))
+    if include_grade_a:
+        a_map = _extract_patterns_for_grade(
+            o, h, l, c, rng, ratio, prev_close, idx,
+            tf_kind, side, min_price, a_rules,
+            allow_pause=allow_pause, excluded_dates=special_dates
+        )
+        for k, pat in a_map.items():
+            if k not in ap_map:
+                pat["grade"] = "A"
+                pat["grade_note"] = _describe_grade_a_reason(pat, ap_rules)
+                candidates.append(pat)
 
-    # 4. Prepare execution & formation arrays (mirrored-space for clean Long/Short support)
-    z_l = df_zone['Low'].to_numpy(dtype=float)
-    z_h = df_zone['High'].to_numpy(dtype=float)
-    z_c = df_zone['Close'].to_numpy(dtype=float)
-    za = {1.0: (z_l, z_c), -1.0: (-z_h, -z_c)}
+    if not candidates:
+        return [], []
 
-    n_ex = len(df_exec)
-    ex_o = df_exec['Open'].to_numpy(dtype=float)
-    ex_h = df_exec['High'].to_numpy(dtype=float)
-    ex_l = df_exec['Low'].to_numpy(dtype=float)
-    ex_c = df_exec['Close'].to_numpy(dtype=float)
-    exa = {1.0: (ex_o, ex_l, ex_h, ex_c), -1.0: (-ex_o, -ex_h, -ex_l, -ex_c)}
-    ex_idx = df_exec.index
-    ex_day = ex_idx.normalize().asi8
-    fmt_ex = "%Y-%m-%d %H:%M" if exec_is_intra else "%Y-%m-%d"
+    run_lows = df_running['Low'].to_numpy(dtype=float) if not df_running.empty else np.array([], dtype=float)
+    run_highs = df_running['High'].to_numpy(dtype=float) if not df_running.empty else np.array([], dtype=float)
+    run_closes = df_running['Close'].to_numpy(dtype=float) if not df_running.empty else np.array([], dtype=float)
 
-    dynamic_rr = exit_strategy_choice.startswith("Zone-width RR")
-    is_custom_rr = exit_strategy_choice.startswith("Custom Fixed RR")
-    is_eod_exit = exit_strategy_choice.endswith("End of Day")
-    if is_custom_rr:
-        base_rr = max(0.5, float(custom_rr))
-    elif exit_strategy_choice == "1:1 Target":
-        base_rr = 1.0
-    elif exit_strategy_choice == "1:3 Target":
-        base_rr = 3.0
+    # Pre-extract daily arrays on HTF so Last Tested Date & Days Since Test are exact to the day
+    if df_d_ref is not None and not df_d_ref.empty:
+        d_idx = df_d_ref.index
+        d_lows = df_d_ref['Low'].to_numpy(dtype=float)
+        d_highs = df_d_ref['High'].to_numpy(dtype=float)
     else:
-        base_rr = 2.0
+        d_idx = None
+        d_lows = d_highs = None
 
-    sq_off_hm = _parse_hhmm(eod_square_off_str, 15 * 60 + 15) if is_eod_exit else None
-    latest_entry_hm = _parse_hhmm(latest_eod_entry_str, 14 * 60 + 45) if is_eod_exit else None
-    if is_eod_exit and sq_off_hm is not None:
-        hard_cap = sq_off_hm - 5
-        latest_entry_hm = hard_cap if latest_entry_hm is None else min(latest_entry_hm, hard_cap)
+    today_date = get_ist_now().date()
+    today_str = today_date.strftime("%Y-%m-%d")
+    ts_fmt = "%Y-%m-%d %H:%M" if is_intraday else "%Y-%m-%d"
+    req_col = "Required rise %" if is_short else "Required fall %"
 
-    cutoff = (12 * 60 + 30) if (entry_before_1230 and is_125m) else None
-    if latest_entry_hm is not None:
-        cutoff = latest_entry_hm if cutoff is None else min(cutoff, latest_entry_hm)
+    untested_rows = []
+    tested_rows = []
 
-    # Lazy 5m intraday cache (fetched only if drilldown enabled & at least one trade passes all filters)
-    m5_loaded = False
-    has5 = False
-    m5a = idx5 = day5 = hm5 = None
-
-    all_patterns.sort(key=lambda x: (x["confirmed_ts"], x["first_legout_idx"]))
-    trades_found = []
-    occupied_intervals = []
-
-    for p in all_patterns:
+    for p in candidates:
         i = p["first_legout_idx"]
-        last = p["last_legout_idx"]
-        is_short = (p["side"] == "short")
-        sign = -1.0 if is_short else 1.0
+        proximal = p["proximal"]
+        distal = p["distal"]
+        zone_height = abs(proximal - distal)
+        if zone_height <= 0:
+            continue
 
-        proximal_r = p["proximal"]
-        distal_r = p["distal"]
+        post_c = c[i + 1:] if (i + 1 < n) else np.array([], dtype=float)
+        post_l = l[i + 1:] if (i + 1 < n) else np.array([], dtype=float)
+        post_h = h[i + 1:] if (i + 1 < n) else np.array([], dtype=float)
+
         if is_short:
-            sl_r = round(distal_r * (1.0 + sl_buffer_pct), 2)
-            risk_per_share = round(sl_r - proximal_r, 4)
-            tripwire_r = proximal_r * (1.0 - buffer_pct)
-        else:
-            sl_r = round(distal_r * (1.0 - sl_buffer_pct), 2)
-            risk_per_share = round(proximal_r - sl_r, 4)
-            tripwire_r = proximal_r * (1.0 + buffer_pct)
-        if risk_per_share <= 0:
-            continue
-
-        width_pct = abs(distal_r - proximal_r) / proximal_r * 100.0
-        rr_ratio = (3.0 if width_pct < zone_width_thr_pct else 2.0) if dynamic_rr else base_rr
-        target_r = round(proximal_r + sign * rr_ratio * risk_per_share, 2)
-
-        proximal, distal = sign * proximal_r, sign * distal_r
-        sl_price, target_price, tripwire = sign * sl_r, sign * target_r, sign * tripwire_r
-
-        # Ensure zone was NOT touched/broken while completing its multi-candle leg-out sequence
-        z_lo, z_cl = za[sign]
-        if last > i and ((z_cl[i + 1:last + 1] < distal).any() or (z_lo[i + 1:last + 1] <= tripwire).any()):
-            continue
-
-        # Locate first execution bar strictly AFTER confirming leg-out closes (zero look-ahead)
-        start_exec = int(ex_idx.searchsorted(p["confirmed_ts"], side="right"))
-        if start_exec >= n_ex:
-            continue
-
-        ex_op, ex_lo, ex_hi, ex_cl = exa[sign]
-        t = _first_true(ex_lo <= tripwire, start_exec)
-        if t < 0:
-            continue
-        d = _first_true(ex_cl < distal, start_exec)
-        if 0 <= d < t:
-            continue  # Zone invalidated before first touch
-
-        trigger_bar_ts = ex_idx[t]
-        trigger_date_only = trigger_bar_ts.date()
-        if exclude_special_sessions and trigger_date_only in exec_special_dates:
-            continue
-        if not (entry_start_dt.date() <= trigger_date_only <= entry_end_dt.date()):
-            continue
-
-        # --- Check 1: Age of Zone at Time of Entry (side-specific for Short if configured) ---
-        age_at_entry_days = max(0, (trigger_date_only - p["base_end_ts"].date()).days)
-        if is_short and short_age_choice != "Same as Long":
-            eff_age_c, eff_age_m = short_age_choice, short_age_mode
-        else:
-            eff_age_c, eff_age_m = age_choice, age_mode
-        if not matches_zone_age(age_at_entry_days, eff_age_c, eff_age_m):
-            continue
-
-        # --- Check 2: Dedicated Long / Short RSI Filter at Time of Entry (Zero Look-Ahead) ---
-        if is_short:
-            side_rsi_tf, side_rsi_p = short_rsi_spec
-            side_rsi_en, side_rsi_cond = short_rsi_enabled, short_rsi_condition
-        else:
-            side_rsi_tf, side_rsi_p = long_rsi_spec
-            side_rsi_en, side_rsi_cond = rsi_enabled, rsi_condition
-
-        r_idx, r_vals, r_by_date = _get_rsi_bundle(side_rsi_tf, side_rsi_p)
-        rsi_val = _lookup_prior_rsi(r_idx, r_vals, trigger_bar_ts, match_by_date=r_by_date)
-        if side_rsi_en and not matches_rsi_condition(rsi_val, side_rsi_cond):
-            continue
-
-        # --- Execution: Optional 5m/1m Intraday Drilldown or Direct Bar Replay ---
-        exact_entry_ts = trigger_bar_ts
-        outcome = "Open (Active)"
-        exit_ts_str = "-"
-        exit_price = float(ex_cl[-1])
-        exec_tf_lbl = "125m" if exec_is_intra else "Daily"
-        fill_src = f"{exec_tf_lbl} bars"
-
-        want_5m = bool(use_intraday_drilldown)
-        if want_5m and not m5_loaded:
-            fetch_from = datetime.combine(entry_start_dt.date() - timedelta(days=2), datetime.min.time())
-            df5, called_5m = fetch_dhan_intraday_incremental(sid, access_token, fetch_from, now_dt, interval="5")
-            any_api_call = any_api_call or bool(called_5m)
-            m5_loaded = True
-            if df5 is not None and not df5.empty:
-                has5 = True
-                o5r = df5['Open'].to_numpy(dtype=float)
-                l5r = df5['Low'].to_numpy(dtype=float)
-                h5r = df5['High'].to_numpy(dtype=float)
-                c5r = df5['Close'].to_numpy(dtype=float)
-                m5a = {1.0: (o5r, l5r, h5r, c5r), -1.0: (-o5r, -h5r, -l5r, -c5r)}
-                idx5 = df5.index
-                day5 = idx5.normalize().asi8
-                hm5 = np.asarray(idx5.hour * 60 + idx5.minute)
-
-        use_5m_trade = want_5m and has5 and (trigger_date_only >= idx5[0].date())
-
-        if use_5m_trade:
-            o5, l5, h5, c5 = m5a[sign]
-            earliest = trigger_bar_ts if exec_is_intra else pd.Timestamp(trigger_date_only).tz_localize(IST)
-            s5 = int(idx5.searchsorted(earliest, side="left"))
-            trig_day_end5 = int(idx5.searchsorted(
-                pd.Timestamp(trigger_date_only).tz_localize(IST) + pd.Timedelta(days=1), side="left"
-            ))
-            e_rel = _first_true(l5[s5:trig_day_end5] <= tripwire, 0) if s5 < trig_day_end5 else -1
-            e = (s5 + e_rel) if e_rel >= 0 else -1
-            fill_src = "5m" if e >= 0 else "5m (no touch found)"
-            if e < 0 and cutoff is not None and (trigger_bar_ts.hour * 60 + trigger_bar_ts.minute) >= cutoff:
-                continue
-            if e < 0:
-                outcome = "Unverified (no 5m touch)"
-                exit_price = proximal
-
-            if e >= 0:
-                m5_touch_ts = idx5[e]
-                resolved_on_1m = False
-
-                df1, called_1m = fetch_dhan_1m_for_date(sid, access_token, m5_touch_ts.date())
-                any_api_call = any_api_call or bool(called_1m)
-                if df1 is not None and not df1.empty:
-                    o1r = df1['Open'].to_numpy(dtype=float)
-                    l1r = df1['Low'].to_numpy(dtype=float)
-                    h1r = df1['High'].to_numpy(dtype=float)
-                    c1r = df1['Close'].to_numpy(dtype=float)
-                    o1 = -o1r if is_short else o1r
-                    l1 = -h1r if is_short else l1r
-                    h1 = -l1r if is_short else h1r
-                    c1 = -c1r if is_short else c1r
-                    idx1 = df1.index
-                    hm1 = np.asarray(idx1.hour * 60 + idx1.minute)
-
-                    is_close_ts_1m = (
-                        (idx1[0].hour == 9 and idx1[0].minute == 16)
-                        and (idx1[-1].hour == 15 and idx1[-1].minute in (15, 30))
-                    )
-                    search_start_1m = (m5_touch_ts + pd.Timedelta(minutes=1)) if is_close_ts_1m else m5_touch_ts
-                    search_end_1m = m5_touch_ts + pd.Timedelta(minutes=5 if is_close_ts_1m else 4)
-                    s1 = int(idx1.searchsorted(search_start_1m, side="left"))
-                    end_win_1m = int(idx1.searchsorted(search_end_1m, side="right"))
-                    e1_rel = _first_true(l1[s1:end_win_1m] <= tripwire, 0) if s1 < end_win_1m else -1
-                    e1 = (s1 + e1_rel) if e1_rel >= 0 else -1
-
-                    if e1 >= 0:
-                        resolved_on_1m = True
-                        exact_entry_ts = idx1[e1]
-                        entry_hm = exact_entry_ts.hour * 60 + exact_entry_ts.minute
-                        if cutoff is not None and entry_hm >= cutoff:
-                            continue
-
-                        if is_eod_exit and sq_off_hm is not None:
-                            max_1m_hm = (
-                                sq_off_hm if is_close_ts_1m
-                                else (sq_off_hm - 1 if sq_off_hm != (15 * 60 + 29) else sq_off_hm)
-                            )
-                            sq_end_1m = int(np.searchsorted(hm1, max_1m_hm, side="right"))
-                            if sq_end_1m <= e1:
-                                continue
-                            last_close_hm_1m = int(hm1[sq_end_1m - 1]) + (0 if is_close_ts_1m else 1)
-                            if (last_close_hm_1m - entry_hm) < 5:
-                                continue
-                        else:
-                            sq_end_1m = len(l1)
-
-                        fill_src = "1m"
-                        if o1[e1] <= sl_price:
-                            outcome = "Skipped (Gapped Past SL)"
-                            exit_ts_str = exact_entry_ts.strftime("%Y-%m-%d %H:%M")
-                            exit_price = proximal
-                        elif l1[e1] <= sl_price:
-                            outcome = "Unsuccessful (SL Hit)"
-                            exit_ts_str = exact_entry_ts.strftime("%Y-%m-%d %H:%M")
-                            exit_price = sl_price
-                        elif is_eod_exit:
-                            kind, k = _scan_exit(l1, h1, sl_price, target_price, e1 + 1, sq_end_1m)
-                            if kind == "SL":
-                                outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
-                                exit_ts_str = idx1[k].strftime("%Y-%m-%d %H:%M")
-                            elif kind == "TP":
-                                outcome, exit_price = f"Successful ({_fmt_rr(rr_ratio)} Target)", target_price
-                                exit_ts_str = idx1[k].strftime("%Y-%m-%d %H:%M")
-                            else:
-                                last_i = sq_end_1m - 1
-                                exit_price = float(c1[last_i])
-                                exit_ts_str = idx1[last_i].strftime("%Y-%m-%d %H:%M")
-                                if exit_price > proximal:
-                                    outcome = "Successful (EOD Close Profit)"
-                                elif exit_price < proximal:
-                                    outcome = "Unsuccessful (EOD Close Loss)"
-                                else:
-                                    outcome = "Breakeven (EOD Close)"
-                        else:
-                            kind, k = _scan_exit(l1, h1, sl_price, target_price, e1 + 1, len(l1))
-                            if kind == "SL":
-                                outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
-                                exit_ts_str = idx1[k].strftime("%Y-%m-%d %H:%M")
-                            elif kind == "TP":
-                                outcome, exit_price = f"Successful ({_fmt_rr(rr_ratio)} Target)", target_price
-                                exit_ts_str = idx1[k].strftime("%Y-%m-%d %H:%M")
-                            else:
-                                next_day_s5 = int(np.searchsorted(day5, day5[e], side="right"))
-                                kind5, k5 = _scan_exit(l5, h5, sl_price, target_price, next_day_s5, len(l5))
-                                if kind5 == "SL":
-                                    outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
-                                    exit_ts_str = idx5[k5].strftime("%Y-%m-%d %H:%M")
-                                elif kind5 == "TP":
-                                    outcome, exit_price = f"Successful ({_fmt_rr(rr_ratio)} Target)", target_price
-                                    exit_ts_str = idx5[k5].strftime("%Y-%m-%d %H:%M")
-
-                if not resolved_on_1m:
-                    exact_entry_ts = m5_touch_ts
-                    entry_hm = exact_entry_ts.hour * 60 + exact_entry_ts.minute
-                    if cutoff is not None and entry_hm >= cutoff:
-                        continue
-
-                    day_end = int(np.searchsorted(day5, day5[e], side="right"))
-                    if is_eod_exit and sq_off_hm is not None:
-                        max_bar_hm = min(15 * 60 + 25, sq_off_hm - 5)
-                        day_hm_slice = hm5[e:day_end]
-                        sq_len5 = int(np.searchsorted(day_hm_slice, max_bar_hm, side="right"))
-                        sq_end_5 = e + sq_len5
-                        if sq_end_5 <= e:
-                            continue
-                        if (int(hm5[sq_end_5 - 1]) + 5 - entry_hm) < 5:
-                            continue
-                    else:
-                        sq_end_5 = day_end
-
-                    if o5[e] <= sl_price:
-                        outcome = "Skipped (Gapped Past SL)"
-                        exit_ts_str = exact_entry_ts.strftime("%Y-%m-%d %H:%M")
-                        exit_price = proximal
-                    elif l5[e] <= sl_price:
-                        outcome = "Unsuccessful (SL Hit)"
-                        exit_ts_str = exact_entry_ts.strftime("%Y-%m-%d %H:%M")
-                        exit_price = sl_price
-                    elif is_eod_exit:
-                        kind, k = _scan_exit(l5, h5, sl_price, target_price, e + 1, sq_end_5)
-                        if kind == "SL":
-                            outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
-                            exit_ts_str = idx5[k].strftime("%Y-%m-%d %H:%M")
-                        elif kind == "TP":
-                            outcome, exit_price = f"Successful ({_fmt_rr(rr_ratio)} Target)", target_price
-                            exit_ts_str = idx5[k].strftime("%Y-%m-%d %H:%M")
-                        else:
-                            last_i = sq_end_5 - 1
-                            exit_price = float(c5[last_i])
-                            exit_ts_str = idx5[last_i].strftime("%Y-%m-%d %H:%M")
-                            if exit_price > proximal:
-                                outcome = "Successful (EOD Close Profit)"
-                            elif exit_price < proximal:
-                                outcome = "Unsuccessful (EOD Close Loss)"
-                            else:
-                                outcome = "Breakeven (EOD Close)"
-                    else:
-                        kind, k = _scan_exit(l5, h5, sl_price, target_price, e + 1, len(l5))
-                        if kind == "SL":
-                            outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
-                            exit_ts_str = idx5[k].strftime("%Y-%m-%d %H:%M")
-                        elif kind == "TP":
-                            outcome, exit_price = f"Successful ({_fmt_rr(rr_ratio)} Target)", target_price
-                            exit_ts_str = idx5[k].strftime("%Y-%m-%d %H:%M")
-        else:
-            if exec_is_intra and cutoff is not None and (trigger_bar_ts.hour * 60 + trigger_bar_ts.minute) >= cutoff:
-                continue
-            if ex_op[t] <= sl_price:
-                outcome = "Skipped (Gapped Past SL)"
-                exit_ts_str = trigger_bar_ts.strftime(fmt_ex)
-                exit_price = proximal
-            else:
-                end_i = int(np.searchsorted(ex_day, ex_day[t], side="right")) if is_eod_exit else n_ex
-                kind, k = _scan_exit(ex_lo, ex_hi, sl_price, target_price, t, end_i, skip_first_tp=True)
-                if kind == "SL":
-                    outcome, exit_price = "Unsuccessful (SL Hit)", sl_price
-                    exit_ts_str = ex_idx[k].strftime(fmt_ex)
-                elif kind == "TP":
-                    outcome = f"Successful ({_fmt_rr(rr_ratio)} Target)"
-                    exit_price = target_price
-                    exit_ts_str = ex_idx[k].strftime(fmt_ex)
-                elif is_eod_exit and end_i > t:
-                    exit_price = float(ex_cl[end_i - 1])
-                    exit_ts_str = ex_idx[end_i - 1].strftime(fmt_ex)
-                    if exit_price > proximal:
-                        outcome = "Successful (EOD Close Profit)"
-                    elif exit_price < proximal:
-                        outcome = "Unsuccessful (EOD Close Loss)"
-                    else:
-                        outcome = "Breakeven (EOD Close)"
-
-        end_of_data_ts = idx5[-1] if use_5m_trade else ex_idx[-1]
-        if exit_ts_str != "-":
-            try:
-                ts_parsed = pd.Timestamp(exit_ts_str)
-                trade_exit_ts = ts_parsed.tz_localize(IST) if ts_parsed.tzinfo is None else ts_parsed.tz_convert(IST)
-            except Exception:
-                trade_exit_ts = end_of_data_ts
-        else:
-            trade_exit_ts = end_of_data_ts
-
-        if no_overlapping_trades and outcome != "Unverified (no 5m touch)":
-            if any((exact_entry_ts < prev_exit) and (trade_exit_ts > prev_entry) for prev_entry, prev_exit in occupied_intervals):
-                continue
-
-        qty = max(1, int(risk_per_trade / risk_per_share))
-        exit_price_r = round(sign * exit_price, 2)
-        gross_pnl = round(qty * sign * (exit_price_r - proximal_r), 2)
-
-        non_executed = outcome in ("Unverified (no 5m touch)", "Skipped (Gapped Past SL)")
-        if non_executed:
-            gross_pnl = 0.0
-            charges = 0.0
-        else:
-            occupied_intervals.append((exact_entry_ts, trade_exit_ts))
-            if deduct_charges:
-                is_delivery = (not is_short) and (trade_exit_ts.date() > exact_entry_ts.date())
-                charges = (
-                    calc_dhan_delivery_charges(qty, proximal_r, exit_price_r, slippage_pct=slippage_pct)
-                    if is_delivery
-                    else calc_dhan_intraday_charges(qty, proximal_r, exit_price_r, is_short=is_short, slippage_pct=slippage_pct)
+            tripwire = proximal * (1.0 - buffer_pct)
+            # Invalidation check: closed (or wicked if strict) above Distal
+            if strict_wick_break:
+                broken = (
+                    (post_h.size > 0 and (post_h > distal).any())
+                    or (run_highs.size > 0 and (run_highs > distal).any())
+                    or (cmp > distal)
                 )
             else:
-                charges = 0.0
-        net_pnl = round(gross_pnl - charges, 2)
+                broken = (
+                    (post_c.size > 0 and (post_c > distal).any())
+                    or (run_closes.size > 0 and (run_closes > distal).any())
+                    or (cmp > distal)
+                )
+            if broken:
+                continue
 
-        entry_fmt = "%Y-%m-%d %H:%M" if (use_5m_trade or exec_is_intra) else "%Y-%m-%d"
-        rsi_rounded = round(rsi_val, 2) if not np.isnan(rsi_val) else np.nan
-        rsi_ref_lbl = f"RSI({side_rsi_p}) [{side_rsi_tf.split()[0]}]"
-
-        row = {
-            "Symbol": f"NSE:{symbol}",
-            "Side": "Short" if is_short else "Long",
-            "Timeframe": timeframe,
-            "Base Date": p["base_date"],
-            "Zone Age at Entry": format_zone_age(age_at_entry_days),
-            "_age_days": age_at_entry_days,
-            "Entry Timestamp": exact_entry_ts.strftime(entry_fmt),
-        }
-        if split_rsi_specs:
-            row["RSI at Entry"] = rsi_rounded
-            row["RSI Ref"] = rsi_ref_lbl
+            hit_post = post_h.size > 0 and (post_h >= tripwire).any()
+            hit_run = run_highs.size > 0 and (run_highs >= tripwire).any()
+            hit_cmp = (cmp >= tripwire)
+            was_tested = bool(hit_post or hit_run or hit_cmp)
+            dist_from_prox = ((proximal - cmp) / cmp) * 100.0
         else:
-            row[rsi_ref_lbl] = rsi_rounded
+            tripwire = proximal * (1.0 + buffer_pct)
+            # Invalidation check: closed (or wicked if strict) below Distal
+            if strict_wick_break:
+                broken = (
+                    (post_l.size > 0 and (post_l < distal).any())
+                    or (run_lows.size > 0 and (run_lows < distal).any())
+                    or (cmp < distal)
+                )
+            else:
+                broken = (
+                    (post_c.size > 0 and (post_c < distal).any())
+                    or (run_closes.size > 0 and (run_closes < distal).any())
+                    or (cmp < distal)
+                )
+            if broken:
+                continue
 
-        row.update({
-            "Entry (Proximal)": proximal_r,
-            "Distal": distal_r,
-            "Stop Loss": sl_r,
-            "Zone Width %": round(width_pct, 2),
-            "RR": _fmt_rr(rr_ratio),
-            "Target": target_r,
-            "Qty": qty,
-            "Status": outcome,
-            "Exit Timestamp": exit_ts_str,
-            "Exit Price": exit_price_r,
-            "Gross P&L (₹)": gross_pnl,
-            "Charges (₹)": charges,
-            "Net P&L (₹)": net_pnl,
-            "Fill Source": fill_src
-        })
-        trades_found.append(row)
+            hit_post = post_l.size > 0 and (post_l <= tripwire).any()
+            hit_run = run_lows.size > 0 and (run_lows <= tripwire).any()
+            hit_cmp = (cmp <= tripwire)
+            was_tested = bool(hit_post or hit_run or hit_cmp)
+            dist_from_prox = ((cmp - proximal) / cmp) * 100.0
 
-    return trades_found, any_api_call
+        age_days = max(0, (today_date - p["base_end_ts"].date()).days)
+
+        if not was_tested:
+            untested_rows.append({
+                "Gfinance ticket": f"NSE:{symbol}",
+                "Quality": p["grade"],
+                "Quality Notes": p["grade_note"],
+                "CMP": round(cmp, 2),
+                "Base date": p["base_date"],
+                "Zone Age": format_zone_age(age_days),
+                "_age_days": age_days,
+                "Proximal": round(proximal, 2),
+                "Distal": round(distal, 2),
+                "Legout candles": p["legout_candles"],
+                "Legout % move": f"{p['pct_move']}%",
+                req_col: round(dist_from_prox, 2),
+            })
+        else:
+            # Compute exact Last Tested date/timestamp, Test Count, and Max Penetration Depth %
+            last_test_ts = None
+            test_count = 0
+            deepest_val = cmp
+
+            if is_htf and d_idx is not None:
+                s_d = int(d_idx.searchsorted(p["first_legout_ts"], side="right"))
+                if s_d < len(d_idx):
+                    if is_short:
+                        t_mask = d_highs[s_d:] >= tripwire
+                        if t_mask.any():
+                            pos_hits = np.flatnonzero(t_mask)
+                            test_count = int(len(pos_hits))
+                            last_test_ts = d_idx[s_d + int(pos_hits[-1])]
+                            deepest_val = max(float(np.max(d_highs[s_d + pos_hits])), cmp)
+                    else:
+                        t_mask = d_lows[s_d:] <= tripwire
+                        if t_mask.any():
+                            pos_hits = np.flatnonzero(t_mask)
+                            test_count = int(len(pos_hits))
+                            last_test_ts = d_idx[s_d + int(pos_hits[-1])]
+                            deepest_val = min(float(np.min(d_lows[s_d + pos_hits])), cmp)
+            else:
+                if i + 1 < n:
+                    if is_short:
+                        t_mask = post_h >= tripwire
+                        if t_mask.any():
+                            pos_hits = np.flatnonzero(t_mask)
+                            test_count = int(len(pos_hits))
+                            last_test_ts = idx[i + 1 + int(pos_hits[-1])]
+                            deepest_val = max(float(np.max(post_h[pos_hits])), cmp)
+                    else:
+                        t_mask = post_l <= tripwire
+                        if t_mask.any():
+                            pos_hits = np.flatnonzero(t_mask)
+                            test_count = int(len(pos_hits))
+                            last_test_ts = idx[i + 1 + int(pos_hits[-1])]
+                            deepest_val = min(float(np.min(post_l[pos_hits])), cmp)
+
+            if hit_cmp:
+                last_test_str = today_str if not is_intraday else get_ist_now().strftime(ts_fmt)
+                days_since_test = 0
+                test_count = max(1, test_count)
+            elif last_test_ts is not None:
+                last_test_str = last_test_ts.strftime(ts_fmt)
+                days_since_test = max(0, (today_date - last_test_ts.date()).days)
+            else:
+                last_test_str = today_str
+                days_since_test = 0
+                test_count = max(1, test_count)
+
+            if is_short:
+                pen_pct = max(0.0, min(100.0, ((deepest_val - proximal) / zone_height) * 100.0))
+                zone_state = "Inside Zone" if hit_cmp else "Rejected (Below Prox)"
+            else:
+                pen_pct = max(0.0, min(100.0, ((proximal - deepest_val) / zone_height) * 100.0))
+                zone_state = "Inside Zone" if hit_cmp else "Bounced (Above Prox)"
+
+            tested_rows.append({
+                "Gfinance ticket": f"NSE:{symbol}",
+                "Quality": p["grade"],
+                "Quality Notes": p["grade_note"],
+                "CMP": round(cmp, 2),
+                "Zone State": zone_state,
+                "Last Tested": last_test_str,
+                "Tested Ago": format_zone_age(days_since_test),
+                "_days_since_test": days_since_test,
+                "Tests": test_count,
+                "Max Depth %": round(pen_pct, 1),
+                "Base date": p["base_date"],
+                "Zone Age": format_zone_age(age_days),
+                "_age_days": age_days,
+                "Proximal": round(proximal, 2),
+                "Distal": round(distal, 2),
+                "Legout candles": p["legout_candles"],
+                "Legout % move": f"{p['pct_move']}%",
+                "Dist from Prox %": round(dist_from_prox, 2),
+            })
+
+    untested_rows.sort(key=lambda x: x[req_col])
+    tested_rows.sort(key=lambda x: (x["_days_since_test"], abs(x["Dist from Prox %"])))
+    return untested_rows, tested_rows
 
 
 # -------------------------------------------------------------
-# PARALLEL RUNNER (workers never touch st.*; the main thread updates the UI)
+# 4. PARALLEL RUNNER (workers never touch st.*; main thread updates UI)
 # -------------------------------------------------------------
 def run_pool(items, work, on_progress):
     ex = ThreadPoolExecutor(max_workers=WORKERS)
@@ -2884,7 +1626,6 @@ def run_pool(items, work, on_progress):
             out.append(res)
             on_progress(n, res)
     finally:
-        # if Streamlit interrupts this run (user clicked something), don't block waiting for queued work
         ex.shutdown(wait=False, cancel_futures=True)
         sync_save()
     return out
@@ -2910,7 +1651,7 @@ if "_creds_loaded" not in st.session_state:
     st.session_state["dhan_creds_source"] = _init["source"]
     st.session_state["_creds_loaded"] = True
 
-# Apply any deferred widget updates BEFORE widgets are instantiated (avoids StreamlitWidgetAlreadyInstantiatedError)
+# Apply any deferred widget updates BEFORE widgets are instantiated
 _pending_cid = st.session_state.pop("_pending_client_id", None)
 if _pending_cid:
     st.session_state["dhan_client_id_inp"] = _pending_cid
@@ -2960,7 +1701,6 @@ dhan_api_key = st.sidebar.text_input("Dhan API Key (app_id)", type="password", k
 dhan_api_secret = st.sidebar.text_input("Dhan API Secret (app_secret)", type="password", key="dhan_api_secret_inp")
 dhan_access_token = st.session_state.get("dhan_session_token", "")
 
-# Connection Status Indicator
 _src_lbl = st.session_state.get("dhan_creds_source", "none")
 _exp_lbl = st.session_state.get("dhan_token_expiry", "")
 if dhan_client_id and dhan_access_token:
@@ -2973,7 +1713,6 @@ elif dhan_client_id and dhan_api_key and dhan_api_secret:
 else:
     st.sidebar.warning("Enter your **Client ID**, **API Key**, and **API Secret** (or add them to Streamlit Secrets).")
 
-# Primary API Key Login Trigger
 _login_btn_lbl = "🔄 Re-Login with Dhan API Key" if dhan_access_token else "🔑 Login with Dhan API Key"
 if st.sidebar.button(_login_btn_lbl, type=("secondary" if dhan_access_token else "primary"), use_container_width=True):
     _login_url, _cid_app, _c_err = dhan_generate_consent_url(dhan_client_id, dhan_api_key, dhan_api_secret)
@@ -3018,10 +1757,9 @@ if st.session_state.get("_dhan_login_url"):
         else:
             st.sidebar.error(_ex_err)
 
-# Save / Logout controls
 _cb1, _cb2 = st.sidebar.columns(2)
 with _cb1:
-    if st.button("💾 Save Keys", use_container_width=True, help="Saves Client ID, API Key, and API Secret locally in .dhan_credentials.json so you never have to re-type them."):
+    if st.button("💾 Save Keys", use_container_width=True, help="Saves Client ID, API Key, and API Secret locally in .dhan_credentials.json."):
         try:
             save_api_key_state(
                 dhan_client_id, dhan_api_key, dhan_api_secret,
@@ -3059,11 +1797,10 @@ st.sidebar.markdown("---")
 st.sidebar.title("💾 Incremental Data Cache")
 d_cnt, i25_cnt, i5_cnt, i1_cnt = get_cache_stats()
 st.sidebar.caption(
-    f"Cached: **{d_cnt}** Daily | **{i25_cnt}** 25m | **{i5_cnt}** 5m | **{i1_cnt}** 1m files.\n"
+    f"Cached: **{d_cnt}** Daily | **{i25_cnt}** 25m files.\n"
     f"Latest expected trading day: `{get_expected_latest_market_date()}`."
 )
 
-# Backup is built ONLY when asked (building it reads + gzips the whole cache; doing that on every rerun froze the app)
 if d_cnt > 0 or i25_cnt > 0 or i5_cnt > 0 or i1_cnt > 0:
     if st.sidebar.button("📦 Prepare Cache Backup", use_container_width=True):
         with st.spinner("Compressing cache..."):
@@ -3108,7 +1845,7 @@ UNIVERSE_OPTIONS = [
 ]
 selected_universe = st.sidebar.selectbox(
     "Select Stock Universe", UNIVERSE_OPTIONS, index=1,
-    help="Applies across all Scanners, Confluence Tabs, and the Backtester."
+    help="Applies across both Tested and Untested Zone scans."
 )
 
 default_min_price = 100.0 if selected_universe.startswith("All Nifty") else 60.0
@@ -3151,22 +1888,18 @@ else:
     )
 
 st.sidebar.markdown("---")
-st.sidebar.title("⚙️ Demand Zone Rules")
-
-base_body_pct = st.sidebar.number_input("Base Candle Body < %", value=40.0, step=5.0)
-leg_body_pct = st.sidebar.number_input("Leg Candle Body > %", value=65.0, step=5.0)
-gap_up_min_pct = st.sidebar.number_input("Gap-Up Leg-Out Min Opening %", value=1.5, step=0.25)
-test_buffer_pct = st.sidebar.number_input("Proximal Touch Buffer %", value=0.25, step=0.05)
-allow_pause_candle = st.sidebar.selectbox("Allow 1 Pause Base Candle", [True, False], index=0)
+st.sidebar.title("⚙️ Global Zone Settings")
+test_buffer_pct = st.sidebar.number_input("Proximal Touch Buffer %", value=0.25, step=0.05, key="sb_buf_pct")
+allow_pause_candle = st.sidebar.selectbox("Allow 1 Pause Base Candle", [True, False], index=0, key="sb_pause")
 
 st.sidebar.markdown("---")
-st.sidebar.title("⏳ Demand Zone Age Filter")
+st.sidebar.title("⏳ Zone Age Filter")
 dz_age_filter = st.sidebar.selectbox(
-    "Age of Demand Zone",
+    "Age of Zone",
     DZ_AGE_OPTIONS,
     index=0,
     key="dz_age_filter",
-    help="Filters Demand Zones across all scanner tabs instantly without re-scanning."
+    help="Filters both Tested and Untested zones instantaneously without re-scanning."
 )
 if dz_age_filter not in ("All Ages", "More than 1 Year Old"):
     dz_age_mode = st.sidebar.selectbox(
@@ -3181,1391 +1914,288 @@ else:
 
 
 # -------------------------------------------------------------
-# SHARED SCAN RUNNER
+# 6. MAIN HOME SCREEN: ZONE TYPE & TIMEFRAME SELECTORS + 2 TABS
 # -------------------------------------------------------------
-def run_zone_scan(fetch_fn, is_intraday, bo_pct, move_pct, label):
-    scan_universe = mapped_stocks[:max_stocks]
-    sec_ids = [sid for _, sid in scan_universe]
-    with st.spinner("Fetching live LTP quotes from DhanHQ & filtering by CMP..."):
-        ltp_map = fetch_dhan_ltp_batch(sec_ids, dhan_client_id, dhan_access_token)
-    eligible = eligible_by_price(scan_universe, ltp_map, min_cmp)
-    total = max(1, len(eligible))
+st.title("🎯 NSE Demand & Supply Zone Engine")
+st.caption(
+    f"Universe: **{selected_universe}** (CMP > ₹{min_cmp:.0f}) • "
+    f"A+ (Strict Best Quality) & A (Relaxed Sharp-Move) Grading • Intact Tested & Untested Zones"
+)
 
-    kw = dict(
-        min_price=min_cmp, base_ratio_max=base_body_pct / 100.0, leg_ratio_min=leg_body_pct / 100.0,
-        bo_pct=bo_pct / 100.0, min_move_pct=move_pct, gap_up_pct=gap_up_min_pct / 100.0,
-        buffer_pct=test_buffer_pct / 100.0, allow_pause=allow_pause_candle, is_intraday=is_intraday
+if "scan_store" not in st.session_state:
+    st.session_state["scan_store"] = {}
+
+# Home Screen Controls
+h1, h2, h3, h4 = st.columns([1.25, 1.25, 1.0, 1.35])
+with h1:
+    selected_zone_type = st.selectbox("1️⃣ Zone Type", ZONE_TYPES, index=0, key="home_zone_type")
+with h2:
+    selected_tf = st.selectbox("2️⃣ Timeframe", SCAN_TIMEFRAMES, index=2, key="home_tf")  # default Daily (1D)
+
+_cfg = TF_CONFIG[selected_tf]
+_tf_kind = _cfg["kind"]
+_is_short = selected_zone_type.startswith("Supply")
+_side = "short" if _is_short else "long"
+_zone_noun = "Supply Zones" if _is_short else "Demand Zones"
+_zone_short = "SZ" if _is_short else "DZ"
+
+with h3:
+    selected_lookback = st.selectbox(
+        f"3️⃣ Lookback ({_cfg['unit']})",
+        _cfg["lookback_opts"],
+        index=0,
+        format_func=lambda x: f"Last {x} {_cfg['unit']}" if _cfg["unit"] == "Days" else f"{x} {_cfg['unit']}",
+        key=f"home_lb_{_tf_kind}"
+    )
+with h4:
+    st.write("")
+    run_scan = st.button(
+        f"🚀 Scan {selected_tf.split()[0]} {_zone_noun}",
+        type="primary",
+        use_container_width=True,
+        key="home_run_scan"
     )
 
-    def work(item):
-        sym, sid = item
-        try:
-            df, called = fetch_fn(sid)
-            zones = []
-            if df is not None and not df.empty:
-                live = ltp_map.get(sid)
-                cmp_ = live if live is not None else float(df['Close'].iloc[-1])
-                if cmp_ > min_cmp:
-                    zones = detect_live_demand_zones(df, sym, cmp_, **kw)
-            return sym, called, zones, None
-        except Exception as e:
-            return sym, False, [], f"{sym}: {e}"
+# Quality & Invalidation Settings Expander (A+ Strict vs A Relaxed Sharp-Move)
+with st.expander(f"⚙️ Zone Quality Rules ({selected_tf}) — A+ (Best Quality) vs A (Relaxed Sharp-Move)"):
+    opt_c1, opt_c2, opt_c3 = st.columns([1.2, 1.4, 1.0])
+    with opt_c1:
+        include_grade_a = st.toggle(
+            "Include Grade A (Relaxed Sharp-Move) Zones",
+            value=True,
+            key="home_incl_grade_a",
+            help="Finds both A+ (strict best quality) and A (relaxed up to 3 base candles / softer body & leg-in during sharp moves) in a single scan."
+        )
+    with opt_c2:
+        distal_rule = st.radio(
+            "Distal Break Rule (Invalidation)",
+            ["Close beyond Distal (Default)", "Wick beyond Distal (Strict)"],
+            index=0,
+            horizontal=True,
+            key="home_distal_rule",
+            help="Default keeps zones whose wick dipped past Distal as long as the candle closed inside/above Distal. Strict discards any wick breach."
+        )
+    with opt_c3:
+        max_per_stock = st.selectbox(
+            "Max Zones / Stock (Display)",
+            [2, 3, 5, 0],
+            index=0,
+            format_func=lambda x: "All" if x == 0 else f"Top {x}",
+            key="home_max_per_stock"
+        )
 
-    progress = st.progress(0.0)
-    status = st.empty()
-    st_ = {"api": 0, "hits": [], "errs": []}
-    t0 = time.time()
-    LIMITER.retries = LIMITER.failures = LIMITER.auth_errors = 0
+    strict_wick_break = distal_rule.startswith("Wick")
 
-    def on_progress(n, res):
-        sym, called, zones, err = res
-        st_["api"] += 1 if called else 0
-        st_["hits"].extend(zones)
-        if err:
-            st_["errs"].append(err)
-        if n % 5 == 0 or n == total:
-            progress.progress(min(1.0, n / total))
-            status.text(f"{label}: {n}/{total} done • {st_['api']} API downloads • {time.time() - t0:.0f}s elapsed")
+    col_ap, col_a = st.columns(2)
+    with col_ap:
+        with st.container(border=True):
+            st.markdown("##### ⭐ Grade A+ (Strict / Best Quality)")
+            ap_def = _cfg["ap"]
+            r1 = st.columns(4)
+            ap_max_bases = r1[0].selectbox("Max Bases", [1, 2, 3], index=[1, 2, 3].index(ap_def["max_bases"]), key=f"ap_b_{_tf_kind}")
+            ap_base_pct = r1[1].number_input("Base < %", min_value=10.0, max_value=80.0, value=ap_def["base_pct"], step=5.0, key=f"ap_bp_{_tf_kind}")
+            ap_legin_pct = r1[2].number_input("Leg-In > %", min_value=20.0, max_value=95.0, value=ap_def["legin_pct"], step=5.0, key=f"ap_li_{_tf_kind}")
+            ap_legout_pct = r1[3].number_input("Leg-Out > %", min_value=20.0, max_value=95.0, value=ap_def["legout_pct"], step=5.0, key=f"ap_lo_{_tf_kind}")
+            r2 = st.columns(4)
+            ap_size_pct = r2[0].number_input("Leg-In Size ≥ %", min_value=0.0, max_value=100.0, value=ap_def["size_pct"], step=5.0, key=f"ap_sz_{_tf_kind}")
+            ap_bo_pct = r2[1].number_input("Breakout ≥ %", min_value=0.0, max_value=10.0, value=ap_def["bo_pct"], step=0.25, key=f"ap_bo_{_tf_kind}")
+            ap_move_pct = r2[2].number_input("Min Move ≥ %", min_value=0.5, max_value=50.0, value=ap_def["move_pct"], step=0.5, key=f"ap_mv_{_tf_kind}")
+            ap_gap_pct = r2[3].number_input("Gap ≥ %", min_value=0.0, max_value=10.0, value=ap_def["gap_pct"], step=0.25, key=f"ap_gp_{_tf_kind}")
 
-    run_pool(eligible, work, on_progress)
-    msg = (f"{label} complete in {time.time() - t0:.0f}s: {len(st_['hits'])} untested zones "
-           f"({st_['api']} downloaded, {len(eligible) - st_['api']} from cache).")
-    if LIMITER.auth_errors:
-        st.error(f"DhanHQ returned {LIMITER.auth_errors} authentication error(s) (HTTP 401/403). Your 24h API Key session may have expired—click **🔑 Login with Dhan API Key** in the left sidebar and retry.")
-    if LIMITER.retries or LIMITER.failures:
-        msg += f" Rate-limit retries: {LIMITER.retries}, failed requests: {LIMITER.failures} (lower API speed if high)."
-    status.success(msg)
-    if st_["errs"]:
-        st.warning(f"{len(st_['errs'])} stocks errored, e.g. {st_['errs'][0]}")
-    return st_["hits"]
+    with col_a:
+        with st.container(border=True):
+            st.markdown("##### ⚡ Grade A (Relaxed — Sharp Move)")
+            a_def = _cfg["a"]
+            ra1 = st.columns(4)
+            a_max_bases = ra1[0].selectbox("Max Bases", [2, 3, 4], index=[2, 3, 4].index(a_def["max_bases"]), disabled=not include_grade_a, key=f"a_b_{_tf_kind}")
+            a_base_pct = ra1[1].number_input("Base < %", min_value=10.0, max_value=85.0, value=a_def["base_pct"], step=5.0, disabled=not include_grade_a, key=f"a_bp_{_tf_kind}")
+            a_legin_pct = ra1[2].number_input("Leg-In > %", min_value=10.0, max_value=95.0, value=a_def["legin_pct"], step=5.0, disabled=not include_grade_a, key=f"a_li_{_tf_kind}")
+            a_legout_pct = ra1[3].number_input("Leg-Out > %", min_value=20.0, max_value=95.0, value=a_def["legout_pct"], step=5.0, disabled=not include_grade_a, key=f"a_lo_{_tf_kind}")
+            ra2 = st.columns(4)
+            a_size_pct = ra2[0].number_input("Leg-In Size ≥ %", min_value=0.0, max_value=100.0, value=a_def["size_pct"], step=5.0, disabled=not include_grade_a, key=f"a_sz_{_tf_kind}")
+            a_bo_pct = ra2[1].number_input("Breakout ≥ %", min_value=0.0, max_value=10.0, value=a_def["bo_pct"], step=0.25, disabled=not include_grade_a, key=f"a_bo_{_tf_kind}")
+            a_move_pct = ra2[2].number_input("Min Move ≥ %", min_value=0.5, max_value=50.0, value=a_def["move_pct"], step=0.5, disabled=not include_grade_a, key=f"a_mv_{_tf_kind}")
+            a_gap_pct = ra2[3].number_input("Gap ≥ %", min_value=0.0, max_value=10.0, value=a_def["gap_pct"], step=0.25, disabled=not include_grade_a, key=f"a_gp_{_tf_kind}")
 
-
-def run_htf_zone_scan(tf_kind, years_lookback, label, max_bases, base_pct,
-                      legin_pct, legin_size_ratio, legout_pct, bo_pct,
-                      move_pct, min_legouts, require_untested):
-    scan_universe = mapped_stocks[:max_stocks]
-    sec_ids = [sid for _, sid in scan_universe]
-    with st.spinner("Fetching live LTP quotes from DhanHQ & filtering by CMP..."):
-        ltp_map = fetch_dhan_ltp_batch(sec_ids, dhan_client_id, dhan_access_token)
-    eligible = eligible_by_price(scan_universe, ltp_map, min_cmp)
-    total = max(1, len(eligible))
-
-    now_dt = get_ist_now()
-    from_dt = max(datetime(1995, 1, 1), now_dt - timedelta(days=int(years_lookback * 365 + 45)))
-
-    kw = dict(
-        tf_kind=tf_kind,
-        min_price=min_cmp,
-        max_bases=max_bases,
-        base_ratio_max=base_pct / 100.0,
-        legin_ratio_min=legin_pct / 100.0,
-        legin_size_ratio=legin_size_ratio,
-        legout_ratio_min=legout_pct / 100.0,
-        bo_pct=bo_pct / 100.0,
-        min_move_pct=move_pct,
-        min_legouts=min_legouts,
-        buffer_pct=test_buffer_pct / 100.0,
-        allow_pause=allow_pause_candle,
-        require_untested=require_untested
-    )
-
-    def work(item):
-        sym, sid = item
-        try:
-            df_d, called = fetch_dhan_daily_incremental(sid, dhan_access_token, from_dt, now_dt)
-            zones = []
-            if df_d is not None and not df_d.empty:
-                live = ltp_map.get(sid)
-                cmp_ = live if live is not None else float(df_d['Close'].iloc[-1])
-                if cmp_ > min_cmp:
-                    zones = detect_live_htf_demand_zones(df_d, sym, cmp_, **kw)
-            return sym, called, zones, None
-        except Exception as e:
-            return sym, False, [], f"{sym}: {e}"
-
-    progress = st.progress(0.0)
-    status = st.empty()
-    st_ = {"api": 0, "hits": [], "errs": []}
-    t0 = time.time()
-    LIMITER.retries = LIMITER.failures = LIMITER.auth_errors = 0
-
-    def on_progress(n, res):
-        sym, called, zones, err = res
-        st_["api"] += 1 if called else 0
-        st_["hits"].extend(zones)
-        if err:
-            st_["errs"].append(err)
-        if n % 5 == 0 or n == total:
-            progress.progress(min(1.0, n / total))
-            status.text(f"{label}: {n}/{total} done • {len(st_['hits'])} zones • {st_['api']} API downloads • {time.time() - t0:.0f}s elapsed")
-
-    run_pool(eligible, work, on_progress)
-    msg = (f"{label} complete in {time.time() - t0:.0f}s: {len(st_['hits'])} zones found "
-           f"({st_['api']} downloaded, {len(eligible) - st_['api']} from cache).")
-    if LIMITER.auth_errors:
-        st.error(f"DhanHQ returned {LIMITER.auth_errors} authentication error(s) (HTTP 401/403). Your 24h API Key session may have expired—click **🔑 Login with Dhan API Key** in the left sidebar and retry.")
-    if LIMITER.retries or LIMITER.failures:
-        msg += f" Rate-limit retries: {LIMITER.retries}, failed requests: {LIMITER.failures} (lower API speed if high)."
-    status.success(msg)
-    if st_["errs"]:
-        st.warning(f"{len(st_['errs'])} stocks errored, e.g. {st_['errs'][0]}")
-    return st_["hits"]
-
-
-# -------------------------------------------------------------
-# 6. MAIN UI
-# -------------------------------------------------------------
-st.title("🎯 NSE Demand Zone Engine (Smart Delta-Cache + Backtester)")
-st.caption(f"Universe: **{selected_universe}** (CMP > ₹{min_cmp:.0f}) • Zero-Redundancy Incremental Cache • Gap-Up (≥{gap_up_min_pct}%) Rule")
-
-for key in (
-    "daily_results", "m125_results",
-    "weekly_results", "monthly_results", "quarterly_results", "half_yearly_results", "yearly_results",
-    "confluence_results", "weekly_conf_results", "bt_results"
-):
-    if key not in st.session_state:
-        st.session_state[key] = pd.DataFrame()
-
-(
-    tab_125m, tab_daily,
-    tab_weekly, tab_monthly, tab_quarterly, tab_half_yearly, tab_yearly,
-    tab_conf, tab_wconf, tab_bt
-) = st.tabs([
-    "⏱️ 125m DZ",
-    "📅 Daily DZ",
-    "📆 Weekly DZ",
-    "🗓️ Monthly DZ",
-    "📊 Quarterly DZ",
-    "📈 Half-Yearly DZ",
-    "🏛️ Yearly DZ",
-    "🏔️ M+D Confluence",
-    "🌊 W+75m/125m",
-    "🧪 Backtester"
-])
-
-view_cols = ["Gfinance ticket", "CMP", "Base date", "Zone Age", "Proximal", "Distal",
-             "Legout candles", "Legout % move", "Required fall %"]
-
-SCAN_COLCFG = {
-    "CMP": st.column_config.NumberColumn("CMP (₹)", format="%.2f"),
-    "Proximal": st.column_config.NumberColumn("Proximal (₹)", format="%.2f"),
-    "Distal": st.column_config.NumberColumn("Distal (₹)", format="%.2f"),
-    "Required fall %": st.column_config.NumberColumn("Required fall (%)", format="%.2f"),
+ap_rules_live = {
+    "max_bases": ap_max_bases, "base_pct": ap_base_pct, "legin_pct": ap_legin_pct,
+    "legout_pct": ap_legout_pct, "size_pct": ap_size_pct, "bo_pct": ap_bo_pct,
+    "move_pct": ap_move_pct, "gap_pct": ap_gap_pct, "min_lo": 1
+}
+a_rules_live = {
+    "max_bases": a_max_bases, "base_pct": a_base_pct, "legin_pct": a_legin_pct,
+    "legout_pct": a_legout_pct, "size_pct": a_size_pct, "bo_pct": a_bo_pct,
+    "move_pct": a_move_pct, "gap_pct": a_gap_pct, "min_lo": 1
 }
 
+# Execute Scan (populates BOTH Tested Zones and Untested Zones in a single pass)
+store_key = (selected_zone_type, selected_tf)
+if run_scan:
+    if not dhan_client_id or not dhan_access_token:
+        st.error("Please log in using **🔑 Login with Dhan API Key** in the left sidebar first.")
+    else:
+        scan_universe = mapped_stocks[:max_stocks]
+        sec_ids = [sid for _, sid in scan_universe]
+        with st.spinner("Fetching live LTP quotes from DhanHQ & filtering by CMP..."):
+            ltp_map = fetch_dhan_ltp_batch(sec_ids, dhan_client_id, dhan_access_token)
+        eligible = eligible_by_price(scan_universe, ltp_map, min_cmp)
+        total = max(1, len(eligible))
 
+        now_dt = get_ist_now()
+        if _cfg["is_intraday"]:
+            from_dt = now_dt - timedelta(days=int(selected_lookback))
+            fetch_fn = (
+                (lambda sid: fetch_dhan_75m_incremental(sid, dhan_access_token, from_dt, now_dt))
+                if _tf_kind == "75m"
+                else (lambda sid: fetch_dhan_125m_incremental(sid, dhan_access_token, from_dt, now_dt))
+            )
+        else:
+            from_dt = max(datetime(1995, 1, 1), now_dt - timedelta(days=int(selected_lookback * 365 + 45)))
+            fetch_fn = lambda sid: fetch_dhan_daily_incremental(sid, dhan_access_token, from_dt, now_dt)
+
+        def scan_work(item):
+            sym, sid = item
+            try:
+                df_raw, called = fetch_fn(sid)
+                if df_raw is None or df_raw.empty:
+                    return sym, called, [], [], None
+                live = ltp_map.get(sid)
+                cmp_ = live if live is not None else float(df_raw['Close'].iloc[-1])
+                if cmp_ <= min_cmp:
+                    return sym, called, [], [], None
+                untested, tested = detect_live_zones(
+                    df_raw, sym, cmp_, tf_kind=_tf_kind, side=_side,
+                    min_price=min_cmp, ap_rules=ap_rules_live, a_rules=a_rules_live,
+                    include_grade_a=include_grade_a, buffer_pct=test_buffer_pct / 100.0,
+                    allow_pause=allow_pause_candle, strict_wick_break=strict_wick_break
+                )
+                return sym, called, untested, tested, None
+            except Exception as e:
+                return sym, False, [], [], f"{sym}: {e}"
+
+        progress = st.progress(0.0)
+        status = st.empty()
+        st_ = {"api": 0, "untested": [], "tested": [], "errs": []}
+        t0 = time.time()
+        LIMITER.retries = LIMITER.failures = LIMITER.auth_errors = 0
+
+        def on_scan_progress(n, res):
+            sym, called, u_rows, t_rows, err = res
+            st_["api"] += 1 if called else 0
+            st_["untested"].extend(u_rows)
+            st_["tested"].extend(t_rows)
+            if err:
+                st_["errs"].append(err)
+            if n % 5 == 0 or n == total:
+                progress.progress(min(1.0, n / total))
+                status.text(
+                    f"{selected_tf} {_zone_noun}: {n}/{total} done • "
+                    f"{len(st_['untested'])} untested | {len(st_['tested'])} tested intact • "
+                    f"{st_['api']} API downloads • {time.time() - t0:.0f}s"
+                )
+
+        run_pool(eligible, scan_work, on_scan_progress)
+        msg = (
+            f"Scan complete ({selected_tf} {_zone_noun}) in {time.time() - t0:.0f}s: "
+            f"**{len(st_['untested'])}** Untested & **{len(st_['tested'])}** Tested (Intact) zones "
+            f"({st_['api']} downloaded, {len(eligible) - st_['api']} from cache)."
+        )
+        if LIMITER.auth_errors:
+            st.error(
+                f"DhanHQ returned {LIMITER.auth_errors} authentication error(s) (HTTP 401/403). "
+                "Your 24h API Key session may have expired—click **🔑 Login with Dhan API Key** in the left sidebar and retry."
+            )
+        if LIMITER.retries or LIMITER.failures:
+            msg += f" Rate-limit retries: {LIMITER.retries}, failed requests: {LIMITER.failures}."
+        status.success(msg)
+        if st_["errs"]:
+            st.warning(f"{len(st_['errs'])} stocks errored, e.g. {st_['errs'][0]}")
+
+        st.session_state["scan_store"][store_key] = {
+            "untested": pd.DataFrame(st_["untested"]),
+            "tested": pd.DataFrame(st_["tested"]),
+            "scanned_at": get_ist_now().strftime("%Y-%m-%d %H:%M IST"),
+        }
+
+
+# -------------------------------------------------------------
+# TABLE & EXPORT HELPERS
+# -------------------------------------------------------------
 def _col_letter(idx):
     return chr(ord("A") + idx)
 
 
-def sheets_tsv(df_show, cols=None):
-    cols = cols or [c for c in view_cols if c in df_show.columns]
+def build_sheets_tsv(df_show, cols, is_short=False):
     sym_col = _col_letter(cols.index("Gfinance ticket"))
     cmp_col = _col_letter(cols.index("CMP"))
     prox_col = _col_letter(cols.index("Proximal"))
+    dist_col_name = "Required rise %" if is_short else "Required fall %"
     lines = ["\t".join(cols)]
     for r_i, r in df_show.iterrows():
         rn = r_i + 2
         row_vals = []
-        for c in cols:
-            if c == "CMP":
+        for c_nm in cols:
+            if c_nm == "CMP":
                 row_vals.append(f'=GOOGLEFINANCE({sym_col}{rn}, "price")')
-            elif c == "Required fall %":
-                row_vals.append(f"=({cmp_col}{rn}-{prox_col}{rn})/{cmp_col}{rn}")
+            elif c_nm in (dist_col_name, "Dist from Prox %"):
+                if is_short:
+                    row_vals.append(f"=({prox_col}{rn}-{cmp_col}{rn})/{cmp_col}{rn}")
+                else:
+                    row_vals.append(f"=({cmp_col}{rn}-{prox_col}{rn})/{cmp_col}{rn}")
             else:
-                row_vals.append(str(r[c]))
+                row_vals.append(str(r[c_nm]))
         lines.append("\t".join(row_vals))
     return "\n".join(lines)
 
 
-def render_scan_results(df_res, zone_label, within_pct, tag, csv_prefix, tsv_name, max_per_stock=2):
-    df_filtered = filter_df_by_zone_age(df_res, dz_age_filter, dz_age_mode)
-    if df_filtered is None or df_filtered.empty:
-        st.warning(
-            f"Found **{len(df_res)}** total {tag} zone(s), but **0** match the current sidebar age filter "
-            f"(`{dz_age_filter}` — `{dz_age_mode}`). Change **Age of Demand Zone** in the sidebar to view them."
-        )
-        return
-
-    df_show = df_filtered.sort_values(by="Required fall %", ascending=True)
-    if max_per_stock and max_per_stock > 0:
-        df_show = df_show.groupby("Gfinance ticket", sort=False).head(max_per_stock)
-    df_show = df_show.reset_index(drop=True)
-
-    show_cols = [c for c in (
-        ["Gfinance ticket", "CMP", "Base date", "Zone Age", "Proximal", "Distal",
-         "Legout candles", "Legout % move", "Status", "Required fall %"]
-    ) if c in df_show.columns]
-
-    m1, m2, m3 = st.columns(3)
-    m1.markdown(f'<div class="metric-box"><div class="metric-val">{len(df_show)}</div><div class="metric-lbl">{zone_label} Matching Zones</div></div>', unsafe_allow_html=True)
-    m2.markdown(f'<div class="metric-box"><div class="metric-val">{df_show.iloc[0]["Gfinance ticket"]}</div><div class="metric-lbl">Closest to Entry</div></div>', unsafe_allow_html=True)
-    m3.markdown(f'<div class="metric-box"><div class="metric-val">{len(df_show[df_show["Required fall %"] <= within_pct])}</div><div class="metric-lbl">Within {within_pct:g}% of Entry</div></div>', unsafe_allow_html=True)
-
-    if dz_age_filter != "All Ages":
-        _mode_note = "" if dz_age_filter == "More than 1 Year Old" else f" ({dz_age_mode})"
-        st.caption(f"⏳ Age Filter Active: **{dz_age_filter}**{_mode_note} — showing {len(df_show)} of {len(df_res)} scanned zone(s).")
-
-    st.markdown(f"### 📋 {tag} Demand Zones")
-    st.dataframe(df_show[show_cols], column_config=SCAN_COLCFG, use_container_width=True, height=450, hide_index=True)
-
-    c_a, c_b = st.columns(2)
-    with c_a:
-        st.download_button(
-            f"📥 Download {zone_label} DZ CSV",
-            data=df_show[show_cols].to_csv(index=False).encode('utf-8'),
-            file_name=f"{csv_prefix}_{selected_universe.split()[0]}_{datetime.now().strftime('%Y-%m-%d')}.csv",
-            mime="text/csv", use_container_width=True,
-            key=f"dl_csv_{csv_prefix}")
-    with c_b:
-        st.download_button(
-            f"📋 Download Google Sheets TSV ({zone_label})",
-            data=sheets_tsv(df_show, show_cols), file_name=tsv_name,
-            mime="text/tab-separated-values", use_container_width=True,
-            key=f"dl_tsv_{csv_prefix}")
-
-
-def render_htf_scanner_tab(tf_kind, icon, title_label, state_key, lookback_opts,
-                           default_bases, default_base_pct, default_legin_pct,
-                           legin_size_ratio, default_legout_pct, default_bo_pct,
-                           default_move_pct, within_pct, csv_prefix, tsv_name):
-    st.subheader(f"{icon} {title_label} Demand Zones")
-    st.caption(
-        f"Resamples your incremental Daily cache into completed **{title_label}** candles (excluding the incomplete running period) "
-        f"and checks live price + running-period daily candles for invalidation and touches. "
-        f"Use **⏳ Demand Zone Age Filter** in the sidebar to filter results instantaneously."
+def _style_quality_df(df_disp):
+    if len(df_disp) > MAX_STYLED_ROWS or "Quality" not in df_disp.columns:
+        return df_disp
+    _q_fn = (
+        lambda v: "color: #10b981; font-weight: 700;" if str(v) == "A+"
+        else ("color: #f59e0b; font-weight: 700;" if str(v) == "A" else "")
     )
+    styler = df_disp.style
+    return styler.map(_q_fn, subset=["Quality"]) if hasattr(styler, "map") else styler.applymap(_q_fn, subset=["Quality"])
 
-    h1, h2, h3, h4, h5 = st.columns([1.05, 1.0, 1.0, 1.05, 1.35])
-    with h1:
-        htf_years = st.selectbox(
-            f"{title_label} Lookback", lookback_opts, index=0,
-            format_func=lambda x: f"{x} Years", key=f"htf_{tf_kind}_years"
-        )
-    with h2:
-        htf_bo = st.number_input(
-            f"{title_label} Breakout ≥ %", value=float(default_bo_pct), step=0.25, key=f"htf_{tf_kind}_bo"
-        )
-    with h3:
-        htf_move = st.number_input(
-            f"{title_label} Min Move ≥ %", value=float(default_move_pct), step=1.0, key=f"htf_{tf_kind}_move"
-        )
-    with h4:
-        htf_min_lo = st.selectbox(
-            "Min Leg-Out Candles", [1, 2, 3], index=0, key=f"htf_{tf_kind}_minlo"
-        )
-    with h5:
-        st.write("")
-        run_htf = st.button(f"{icon} Scan {title_label} DZ", type="primary", use_container_width=True, key=f"run_{tf_kind}_btn")
 
-    with st.expander(f"⚙️ {title_label} Zone Quality Settings"):
-        q1, q2, q3, q4, q5 = st.columns(5)
-        with q1:
-            base_idx = [1, 2, 3].index(default_bases) if default_bases in (1, 2, 3) else 1
-            htf_max_bases = st.selectbox("Max Base Candles", [1, 2, 3], index=base_idx, key=f"htf_{tf_kind}_bases")
-        with q2:
-            htf_base_pct = st.number_input("Base Body < %", value=float(default_base_pct), step=5.0, key=f"htf_{tf_kind}_bpct")
-        with q3:
-            htf_legin_pct = st.number_input("Leg-In Body > %", value=float(default_legin_pct), step=5.0, key=f"htf_{tf_kind}_lipct")
-        with q4:
-            htf_legout_pct = st.number_input("Leg-Out Body > %", value=float(default_legout_pct), step=5.0, key=f"htf_{tf_kind}_lopct")
-        with q5:
-            htf_untested = st.checkbox(
-                "100% Untested Only", value=True, key=f"htf_{tf_kind}_untested",
-                help="Uncheck to also show intact zones that have been tapped without closing below Distal."
-            )
+# -------------------------------------------------------------
+# TWO MAIN TABS: TESTED ZONES & UNTESTED ZONES
+# -------------------------------------------------------------
+cached_pair = st.session_state["scan_store"].get(store_key)
+df_tested_raw = cached_pair["tested"] if cached_pair else pd.DataFrame()
+df_untested_raw = cached_pair["untested"] if cached_pair else pd.DataFrame()
 
-    if run_htf:
-        if not dhan_client_id or not dhan_access_token:
-            st.error("Please log in using **🔑 Login with Dhan API Key** in the left sidebar first.")
-        else:
-            hits = run_htf_zone_scan(
-                tf_kind=tf_kind,
-                years_lookback=htf_years,
-                label=f"{title_label} scan",
-                max_bases=htf_max_bases,
-                base_pct=htf_base_pct,
-                legin_pct=htf_legin_pct,
-                legin_size_ratio=legin_size_ratio,
-                legout_pct=htf_legout_pct,
-                bo_pct=htf_bo,
-                move_pct=htf_move,
-                min_legouts=htf_min_lo,
-                require_untested=htf_untested
-            )
-            st.session_state[state_key] = pd.DataFrame(hits)
+_t_badge = f" ({len(df_tested_raw)})" if not df_tested_raw.empty else ""
+_u_badge = f" ({len(df_untested_raw)})" if not df_untested_raw.empty else ""
 
-    if not st.session_state[state_key].empty:
-        render_scan_results(
-            st.session_state[state_key], title_label, within_pct, title_label, csv_prefix, tsv_name
+tab_tested, tab_untested = st.tabs([
+    f"🔄 Tested Zones{_t_badge}",
+    f"🎯 Untested Zones{_u_badge}",
+])
+
+# =============================================================
+# TAB 1: TESTED ZONES (Recently Tested & Intact Above/Below Distal)
+# =============================================================
+with tab_tested:
+    if df_tested_raw.empty:
+        st.info(
+            f"No **{selected_tf} {_zone_noun}** scanned yet (or 0 intact tested zones found). "
+            f"Choose your Zone Type & Timeframe above and click **'🚀 Scan {selected_tf.split()[0]} {_zone_noun}'**."
         )
     else:
-        st.info(f"Select your Stock Universe in the sidebar and click **'{icon} Scan {title_label} DZ'**.")
-
-
-# =============================================================
-# TAB 1: DAILY DEMAND ZONES
-# =============================================================
-with tab_daily:
-    c1, c2, c3, c4 = st.columns([1.2, 1.2, 1.2, 1.4])
-    with c1:
-        daily_years = st.selectbox("Daily Lookback", [3, 5, 1], index=0, format_func=lambda x: f"{x} Years")
-    with c2:
-        daily_bo_pct = st.number_input("Daily Breakout ≥ %", value=1.0, step=0.25)
-    with c3:
-        daily_move_pct = st.number_input("Daily Min Move ≥ %", value=7.0, step=0.5)
-    with c4:
-        st.write("")
-        run_daily = st.button("🚀 Scan Daily Demand Zones", type="primary", use_container_width=True)
-
-    if run_daily:
-        if not dhan_client_id or not dhan_access_token:
-            st.error("Please log in using **🔑 Login with Dhan API Key** in the left sidebar first.")
-        else:
-            now_dt = get_ist_now()
-            from_dt = now_dt - timedelta(days=int(daily_years * 365 + 15))
-            hits = run_zone_scan(
-                lambda sid: fetch_dhan_daily_incremental(sid, dhan_access_token, from_dt, now_dt),
-                False, daily_bo_pct, daily_move_pct, "Daily scan")
-            st.session_state.daily_results = pd.DataFrame(hits)
-
-    if not st.session_state.daily_results.empty:
-        render_scan_results(st.session_state.daily_results, "Daily", 3.0, "Daily",
-                            "Dhan_Daily_DZ", "Dhan_Daily_DZ_GoogleSheets.tsv")
-    else:
-        st.info("Select your Stock Universe in the sidebar and click **'🚀 Scan Daily Demand Zones'**.")
-
-# =============================================================
-# TAB 2: 125-MINUTE DEMAND ZONES
-# =============================================================
-with tab_125m:
-    c1, c2, c3, c4 = st.columns([1.2, 1.2, 1.2, 1.4])
-    with c1:
-        m125_days = st.selectbox("125m Lookback", [90, 180, 365], index=0, format_func=lambda x: f"Last {x} Days")
-    with c2:
-        m125_bo_pct = st.number_input("125m Breakout ≥ %", value=0.5, step=0.1)
-    with c3:
-        m125_move_pct = st.number_input("125m Min Move ≥ %", value=3.5, step=0.25)
-    with c4:
-        st.write("")
-        run_125m = st.button("⚡ Scan 125-Min Demand Zones", type="primary", use_container_width=True)
-
-    if run_125m:
-        if not dhan_client_id or not dhan_access_token:
-            st.error("Please log in using **🔑 Login with Dhan API Key** in the left sidebar first.")
-        else:
-            now_dt = get_ist_now()
-            from_dt = now_dt - timedelta(days=m125_days)
-            hits = run_zone_scan(
-                lambda sid: fetch_dhan_125m_incremental(sid, dhan_access_token, from_dt, now_dt),
-                True, m125_bo_pct, m125_move_pct, "125m scan")
-            st.session_state.m125_results = pd.DataFrame(hits)
-
-    if not st.session_state.m125_results.empty:
-        render_scan_results(st.session_state.m125_results, "125m", 2.0, "125-Minute",
-                            "Dhan_125m_DZ", "Dhan_125m_DZ_GoogleSheets.tsv")
-    else:
-        st.info("Select your Stock Universe in the sidebar and click **'⚡ Scan 125-Min Demand Zones'**.")
-
-# =============================================================
-# HTF TABS: WEEKLY, MONTHLY, QUARTERLY, HALF-YEARLY, YEARLY DZ
-# =============================================================
-with tab_weekly:
-    render_htf_scanner_tab(
-        tf_kind="weekly", icon="📆", title_label="Weekly", state_key="weekly_results",
-        lookback_opts=[5, 3, 10, 2], default_bases=2, default_base_pct=45.0,
-        default_legin_pct=55.0, legin_size_ratio=0.40, default_legout_pct=60.0,
-        default_bo_pct=2.0, default_move_pct=10.0, within_pct=5.0,
-        csv_prefix="Dhan_Weekly_DZ", tsv_name="Dhan_Weekly_DZ_GoogleSheets.tsv"
-    )
-
-with tab_monthly:
-    render_htf_scanner_tab(
-        tf_kind="monthly", icon="🗓️", title_label="Monthly", state_key="monthly_results",
-        lookback_opts=[10, 15, 5, 20], default_bases=3, default_base_pct=50.0,
-        default_legin_pct=50.0, legin_size_ratio=0.35, default_legout_pct=55.0,
-        default_bo_pct=1.0, default_move_pct=8.0, within_pct=7.0,
-        csv_prefix="Dhan_Monthly_DZ", tsv_name="Dhan_Monthly_DZ_GoogleSheets.tsv"
-    )
-
-with tab_quarterly:
-    render_htf_scanner_tab(
-        tf_kind="quarterly", icon="📊", title_label="Quarterly", state_key="quarterly_results",
-        lookback_opts=[15, 20, 10, 25], default_bases=3, default_base_pct=50.0,
-        default_legin_pct=50.0, legin_size_ratio=0.35, default_legout_pct=55.0,
-        default_bo_pct=1.0, default_move_pct=12.0, within_pct=10.0,
-        csv_prefix="Dhan_Quarterly_DZ", tsv_name="Dhan_Quarterly_DZ_GoogleSheets.tsv"
-    )
-
-with tab_half_yearly:
-    render_htf_scanner_tab(
-        tf_kind="half_yearly", icon="📈", title_label="Half-Yearly", state_key="half_yearly_results",
-        lookback_opts=[20, 25, 15, 10], default_bases=2, default_base_pct=50.0,
-        default_legin_pct=50.0, legin_size_ratio=0.35, default_legout_pct=55.0,
-        default_bo_pct=1.0, default_move_pct=15.0, within_pct=12.0,
-        csv_prefix="Dhan_HalfYearly_DZ", tsv_name="Dhan_HalfYearly_DZ_GoogleSheets.tsv"
-    )
-
-with tab_yearly:
-    render_htf_scanner_tab(
-        tf_kind="yearly", icon="🏛️", title_label="Yearly", state_key="yearly_results",
-        lookback_opts=[25, 20, 15, 30], default_bases=2, default_base_pct=50.0,
-        default_legin_pct=50.0, legin_size_ratio=0.35, default_legout_pct=55.0,
-        default_bo_pct=1.0, default_move_pct=20.0, within_pct=15.0,
-        csv_prefix="Dhan_Yearly_DZ", tsv_name="Dhan_Yearly_DZ_GoogleSheets.tsv"
-    )
-
-# =============================================================
-# TAB 3: DAILY-IN-MONTHLY CONFLUENCE (1D + 1M)
-# =============================================================
-with tab_conf:
-    st.subheader("🏔️ Daily DZ Inside / Up To +5% Above Monthly DZ")
-    st.caption(
-        f"Finds stocks with a strict untested **Daily Demand Zone** lying either **within a valid Monthly DZ** "
-        f"(`M-Distal ≤ D-Distal < D-Proximal ≤ M-Proximal`) or with its **Daily Proximal up to X% above the Monthly Proximal**. "
-        f"Uses the incremental Daily cache (resampled to completed Monthly candles)."
-    )
-
-    mc1, mc2, mc3, mc4 = st.columns([1.1, 1.1, 1.2, 1.4])
-    with mc1:
-        conf_years = st.selectbox("Monthly/Daily Lookback", [10, 15, 5], index=0, format_func=lambda x: f"{x} Years", key="conf_years")
-        conf_max_above = st.number_input("Max Daily Prox Above M-Prox (%)", min_value=0.0, max_value=25.0, value=5.0, step=0.5, key="conf_max_above")
-    with mc2:
-        conf_d_bo = st.number_input("Daily Breakout ≥ %", value=1.0, step=0.25, key="conf_d_bo")
-        conf_d_move = st.number_input("Daily Min Move ≥ %", value=7.0, step=0.5, key="conf_d_move")
-    with mc3:
-        conf_m_bases = st.selectbox("Max Monthly Base Candles", [3, 2, 1], index=0, key="conf_m_bases")
-        conf_m_untested = st.checkbox(
-            "Require 100% Untested Monthly DZ", value=True, key="conf_m_untested",
-            help="On = Monthly DZ must never have been tapped. Off = also includes intact Monthly DZs that were tapped without closing below Monthly Distal and produced a fresh Daily DZ bounce."
-        )
-    with mc4:
-        st.write("")
-        st.write("")
-        run_conf = st.button("🏔️ Scan Daily + Monthly Confluence", type="primary", use_container_width=True)
-
-    with st.expander("⚙️ Monthly Demand Zone Quality Thresholds (MTFA Relaxed Defaults)"):
-        mr1, mr2, mr3, mr4, mr5 = st.columns(5)
-        with mr1:
-            conf_m_base_pct = st.number_input("Monthly Base Body < %", value=50.0, step=5.0, key="conf_m_base_pct")
-        with mr2:
-            conf_m_legin_pct = st.number_input("Monthly Leg-In Body > %", value=50.0, step=5.0, key="conf_m_legin_pct")
-        with mr3:
-            conf_m_legout_pct = st.number_input("Monthly Leg-Out Body > %", value=55.0, step=5.0, key="conf_m_legout_pct")
-        with mr4:
-            conf_m_bo_pct = st.number_input("Monthly Breakout ≥ %", value=1.0, step=0.5, key="conf_m_bo_pct")
-        with mr5:
-            conf_m_move_pct = st.number_input("Monthly Min Move ≥ %", value=8.0, step=1.0, key="conf_m_move_pct")
-
-    if run_conf:
-        if not dhan_client_id or not dhan_access_token:
-            st.error("Please log in using **🔑 Login with Dhan API Key** in the left sidebar first.")
-        else:
-            scan_universe = mapped_stocks[:max_stocks]
-            sec_ids = [sid for _, sid in scan_universe]
-            with st.spinner("Fetching live LTP quotes from DhanHQ & filtering by CMP..."):
-                ltp_map = fetch_dhan_ltp_batch(sec_ids, dhan_client_id, dhan_access_token)
-            eligible = eligible_by_price(scan_universe, ltp_map, min_cmp)
-            total = max(1, len(eligible))
-
-            now_dt = get_ist_now()
-            from_dt = now_dt - timedelta(days=int(conf_years * 365 + 45))
-
-            conf_kw = dict(
-                min_price=min_cmp,
-                d_base_ratio_max=base_body_pct / 100.0,
-                d_leg_ratio_min=leg_body_pct / 100.0,
-                d_bo_pct=conf_d_bo / 100.0,
-                d_min_move_pct=conf_d_move,
-                d_gap_up_pct=gap_up_min_pct / 100.0,
-                d_buffer_pct=test_buffer_pct / 100.0,
-                allow_pause=allow_pause_candle,
-                m_max_bases=conf_m_bases,
-                m_base_ratio_max=conf_m_base_pct / 100.0,
-                m_legin_ratio_min=conf_m_legin_pct / 100.0,
-                m_legin_size_ratio=0.35,
-                m_legout_ratio_min=conf_m_legout_pct / 100.0,
-                m_bo_pct=conf_m_bo_pct / 100.0,
-                m_min_move_pct=conf_m_move_pct,
-                require_untested_monthly=conf_m_untested,
-                max_above_pct=conf_max_above
+        tf_f1, tf_f2, tf_f3, tf_f4 = st.columns([1.2, 1.15, 1.15, 1.15])
+        with tf_f1:
+            t_grade_flt = st.radio(
+                "Quality Grade", ["All (A+ & A)", "A+ Only", "A Only"],
+                index=0, horizontal=True, key="t_grade_flt"
             )
-
-            def conf_work(item):
-                sym, sid = item
-                try:
-                    df_d, called = fetch_dhan_daily_incremental(sid, dhan_access_token, from_dt, now_dt)
-                    hits = []
-                    if df_d is not None and not df_d.empty:
-                        live = ltp_map.get(sid)
-                        cmp_ = live if live is not None else float(df_d['Close'].iloc[-1])
-                        if cmp_ > min_cmp:
-                            hits = detect_daily_in_monthly_zones(df_d, sym, cmp_, **conf_kw)
-                    return sym, called, hits, None
-                except Exception as e:
-                    return sym, False, [], f"{sym}: {e}"
-
-            progress = st.progress(0.0)
-            status = st.empty()
-            c_state = {"api": 0, "hits": [], "errs": []}
-            t0 = time.time()
-            LIMITER.retries = LIMITER.failures = LIMITER.auth_errors = 0
-
-            def conf_progress(n, res):
-                sym, called, hits, err = res
-                c_state["api"] += 1 if called else 0
-                c_state["hits"].extend(hits)
-                if err:
-                    c_state["errs"].append(err)
-                if n % 5 == 0 or n == total:
-                    progress.progress(min(1.0, n / total))
-                    status.text(f"Confluence scan: {n}/{total} done • {len(c_state['hits'])} matches • {c_state['api']} API downloads • {time.time() - t0:.0f}s")
-
-            run_pool(eligible, conf_work, conf_progress)
-            msg = (f"Daily-in-Monthly scan complete in {time.time() - t0:.0f}s: {len(c_state['hits'])} confluence zones "
-                   f"({c_state['api']} downloaded, {len(eligible) - c_state['api']} from cache).")
-            if LIMITER.auth_errors:
-                st.error(f"DhanHQ returned {LIMITER.auth_errors} authentication error(s) (HTTP 401/403). Your 24h API Key session may have expired—click **🔑 Login with Dhan API Key** in the left sidebar and retry.")
-            if LIMITER.retries or LIMITER.failures:
-                msg += f" Rate-limit retries: {LIMITER.retries}, failed requests: {LIMITER.failures}."
-            status.success(msg)
-            if c_state["errs"]:
-                st.warning(f"{len(c_state['errs'])} stocks errored, e.g. {c_state['errs'][0]}")
-            st.session_state.confluence_results = pd.DataFrame(c_state["hits"])
-
-    if not st.session_state.confluence_results.empty:
-        df_conf_all = st.session_state.confluence_results.sort_values(by="Required fall %", ascending=True).reset_index(drop=True)
-        n_inside = int((df_conf_all["_align_cat"] == "Inside Monthly DZ").sum())
-        n_above = int((df_conf_all["_align_cat"] == "Above Monthly Prox").sum())
-
-        k1, k2, k3, k4 = st.columns(4)
-        k1.markdown(f'<div class="metric-box"><div class="metric-val">{len(df_conf_all)}</div><div class="metric-lbl">Total Confluence Setups</div></div>', unsafe_allow_html=True)
-        k2.markdown(f'<div class="metric-box"><div class="metric-val win-text">{n_inside}</div><div class="metric-lbl">Inside Monthly DZ</div></div>', unsafe_allow_html=True)
-        k3.markdown(f'<div class="metric-box"><div class="metric-val">{n_above}</div><div class="metric-lbl">0–{conf_max_above:g}% Above M-Prox</div></div>', unsafe_allow_html=True)
-        k4.markdown(f'<div class="metric-box"><div class="metric-val">{df_conf_all.iloc[0]["Gfinance ticket"]} ({df_conf_all.iloc[0]["Required fall %"]:.2f}%)</div><div class="metric-lbl">Closest to Daily Entry</div></div>', unsafe_allow_html=True)
-
-        align_filter = st.radio(
-            "Filter Alignment",
-            ["All Confluence Setups", "Inside Monthly DZ only", f"0–{conf_max_above:g}% Above Monthly Prox only"],
-            horizontal=True,
-            key="conf_align_filter"
-        )
-        df_conf = filter_df_by_zone_age(df_conf_all, dz_age_filter, dz_age_mode)
-        if align_filter == "Inside Monthly DZ only":
-            df_conf = df_conf[df_conf["_align_cat"] == "Inside Monthly DZ"].reset_index(drop=True)
-        elif align_filter.startswith("0–"):
-            df_conf = df_conf[df_conf["_align_cat"] == "Above Monthly Prox"].reset_index(drop=True)
-        else:
-            df_conf = df_conf.reset_index(drop=True)
-
-        conf_cols = [c for c in [
-            "Gfinance ticket", "CMP", "Alignment", "Offset vs M-Prox %",
-            "Daily Base Date", "Zone Age", "Daily Proximal", "Daily Distal", "Daily Legout / Move",
-            "Monthly Base Date", "Monthly Proximal", "Monthly Distal", "Monthly Status",
-            "Required fall %"
-        ] if c in df_conf.columns]
-        conf_colcfg = {
-            "CMP": st.column_config.NumberColumn("CMP (₹)", format="%.2f"),
-            "Offset vs M-Prox %": st.column_config.NumberColumn("Offset vs M-Prox (%)", format="%.2f"),
-            "Daily Proximal": st.column_config.NumberColumn("Daily Prox (₹)", format="%.2f"),
-            "Daily Distal": st.column_config.NumberColumn("Daily Dist (₹)", format="%.2f"),
-            "Monthly Proximal": st.column_config.NumberColumn("Monthly Prox (₹)", format="%.2f"),
-            "Monthly Distal": st.column_config.NumberColumn("Monthly Dist (₹)", format="%.2f"),
-            "Required fall %": st.column_config.NumberColumn("Required fall (%)", format="%.2f"),
-        }
-
-        st.markdown("### 📋 Daily-in-Monthly Confluence Watchlist")
-        if not df_conf.empty:
-            st.dataframe(df_conf[conf_cols], column_config=conf_colcfg, use_container_width=True, height=460, hide_index=True)
-
-            def _conf_tsv(df_s):
-                sym_c = _col_letter(conf_cols.index("Gfinance ticket"))
-                cmp_c = _col_letter(conf_cols.index("CMP"))
-                prox_c = _col_letter(conf_cols.index("Daily Proximal"))
-                lines = ["\t".join(conf_cols)]
-                for r_i, r in df_s.iterrows():
-                    rn = r_i + 2
-                    vals = []
-                    for col in conf_cols:
-                        if col == "CMP":
-                            vals.append(f'=GOOGLEFINANCE({sym_c}{rn}, "price")')
-                        elif col == "Required fall %":
-                            vals.append(f"=({cmp_c}{rn}-{prox_c}{rn})/{cmp_c}{rn}")
-                        else:
-                            vals.append(str(r[col]))
-                    lines.append("\t".join(vals))
-                return "\n".join(lines)
-
-            dl1, dl2 = st.columns(2)
-            with dl1:
-                st.download_button(
-                    "📥 Download Confluence CSV",
-                    data=df_conf[conf_cols].to_csv(index=False).encode("utf-8"),
-                    file_name=f"Dhan_Daily_in_Monthly_DZ_{selected_universe.split()[0]}_{datetime.now().strftime('%Y-%m-%d')}.csv",
-                    mime="text/csv", use_container_width=True
-                )
-            with dl2:
-                st.download_button(
-                    "📋 Download Google Sheets TSV (Confluence)",
-                    data=_conf_tsv(df_conf),
-                    file_name="Dhan_Daily_in_Monthly_GoogleSheets.tsv",
-                    mime="text/tab-separated-values", use_container_width=True
-                )
-        else:
-            st.info("No setups match the selected alignment filter.")
-    else:
-        st.info("Select your Stock Universe in the sidebar and click **'🏔️ Scan Daily + Monthly Confluence'**.")
-
-# =============================================================
-# TAB 4: WEEKLY + 75M / 125M CONFLUENCE
-# =============================================================
-with tab_wconf:
-    st.subheader("🌊 75-Min / 125-Min DZ Inside or Up To +5% Above Weekly DZ")
-    st.caption(
-        "Finds stocks with a strict untested **75m and/or 125m Demand Zone** lying either **within a valid Weekly DZ** "
-        "(`W-Distal ≤ LTF-Distal < LTF-Proximal ≤ W-Proximal`) or with its **LTF Proximal up to X% above the Weekly Proximal**. "
-        "Both 75m (5 bars/day) and 125m (3 bars/day) are built from your cached 25m data, and stocks whose recent price never approached a Weekly DZ skip 25m downloads automatically."
-    )
-
-    wc1, wc2, wc3, wc4 = st.columns([1.15, 1.15, 1.2, 1.4])
-    with wc1:
-        wconf_ltf_mode = st.selectbox(
-            "Lower Timeframe(s)",
-            ["Both 75m & 125m", "75-Min (75m) only", "125-Min (125m) only"],
-            index=0, key="wconf_ltf_mode"
-        )
-        wconf_max_above = st.number_input("Max LTF Prox Above W-Prox (%)", min_value=0.0, max_value=25.0, value=5.0, step=0.5, key="wconf_max_above")
-    with wc2:
-        wconf_w_years = st.selectbox("Weekly Lookback", [3, 5, 2, 10], index=0, format_func=lambda x: f"{x} Years", key="wconf_w_years")
-        wconf_ltf_days = st.selectbox("75m/125m Lookback", [90, 180, 365], index=0, format_func=lambda x: f"Last {x} Days", key="wconf_ltf_days")
-    with wc3:
-        wconf_w_bases = st.selectbox("Max Weekly Base Candles", [2, 3, 1], index=0, key="wconf_w_bases")
-        wconf_w_untested = st.checkbox(
-            "Require 100% Untested Weekly DZ", value=True, key="wconf_w_untested",
-            help="On = Weekly DZ must never have been tapped. Off = also includes intact Weekly DZs that were tapped without closing below Weekly Distal and formed a fresh 75m/125m DZ bounce."
-        )
-    with wc4:
-        st.write("")
-        st.write("")
-        run_wconf = st.button("🌊 Scan Weekly + 75m/125m Confluence", type="primary", use_container_width=True)
-
-    with st.expander("⚙️ Weekly & 75m/125m Quality Thresholds"):
-        st.markdown("**Weekly Demand Zone (HTF)**")
-        wr1, wr2, wr3, wr4, wr5 = st.columns(5)
-        with wr1:
-            wconf_w_base_pct = st.number_input("Weekly Base Body < %", value=45.0, step=5.0, key="wconf_w_base_pct")
-        with wr2:
-            wconf_w_legin_pct = st.number_input("Weekly Leg-In Body > %", value=55.0, step=5.0, key="wconf_w_legin_pct")
-        with wr3:
-            wconf_w_legout_pct = st.number_input("Weekly Leg-Out Body > %", value=60.0, step=5.0, key="wconf_w_legout_pct")
-        with wr4:
-            wconf_w_bo_pct = st.number_input("Weekly Breakout ≥ %", value=2.0, step=0.5, key="wconf_w_bo_pct")
-        with wr5:
-            wconf_w_move_pct = st.number_input("Weekly Min Move ≥ %", value=10.0, step=1.0, key="wconf_w_move_pct")
-
-        st.markdown("**75m / 125m Demand Zone (LTF Execution — uses sidebar Base/Leg/Gap-Up/Buffer rules)**")
-        lr1, lr2, lr3, lr4 = st.columns(4)
-        with lr1:
-            wconf_75_bo = st.number_input("75m Breakout ≥ %", value=0.5, step=0.1, key="wconf_75_bo")
-        with lr2:
-            wconf_75_move = st.number_input("75m Min Move ≥ %", value=3.0, step=0.25, key="wconf_75_move")
-        with lr3:
-            wconf_125_bo = st.number_input("125m Breakout ≥ %", value=0.5, step=0.1, key="wconf_125_bo")
-        with lr4:
-            wconf_125_move = st.number_input("125m Min Move ≥ %", value=3.5, step=0.25, key="wconf_125_move")
-
-    if run_wconf:
-        if not dhan_client_id or not dhan_access_token:
-            st.error("Please log in using **🔑 Login with Dhan API Key** in the left sidebar first.")
-        else:
-            scan_universe = mapped_stocks[:max_stocks]
-            sec_ids = [sid for _, sid in scan_universe]
-            with st.spinner("Fetching live LTP quotes from DhanHQ & filtering by CMP..."):
-                ltp_map = fetch_dhan_ltp_batch(sec_ids, dhan_client_id, dhan_access_token)
-            eligible = eligible_by_price(scan_universe, ltp_map, min_cmp)
-            total = max(1, len(eligible))
-
-            now_dt = get_ist_now()
-            w_from_dt = now_dt - timedelta(days=int(wconf_w_years * 365 + 21))
-            ltf_from_dt = now_dt - timedelta(days=int(wconf_ltf_days))
-
-            if wconf_ltf_mode == "75-Min (75m) only":
-                ltf_targets = ("75m",)
-            elif wconf_ltf_mode == "125-Min (125m) only":
-                ltf_targets = ("125m",)
-            else:
-                ltf_targets = ("75m", "125m")
-
-            w_kw = dict(
-                max_bases=wconf_w_bases,
-                base_ratio_max=wconf_w_base_pct / 100.0,
-                legin_ratio_min=wconf_w_legin_pct / 100.0,
-                legin_size_ratio=0.40,
-                legout_ratio_min=wconf_w_legout_pct / 100.0,
-                bo_pct=wconf_w_bo_pct / 100.0,
-                min_move_pct=wconf_w_move_pct,
-                allow_pause=allow_pause_candle,
-                require_untested=wconf_w_untested
+        with tf_f2:
+            rec_opts = list(RECENT_TEST_WINDOWS.keys())
+            def_rec_idx = rec_opts.index(_cfg["default_recent_test"]) if _cfg["default_recent_test"] in rec_opts else 3
+            t_recent_choice = st.selectbox(
+                "Tested Within", rec_opts, index=def_rec_idx, key=f"t_recent_{_tf_kind}"
             )
-            ltf_kw = dict(
-                ltf_list=ltf_targets,
-                min_price=min_cmp,
-                ltf_base_ratio_max=base_body_pct / 100.0,
-                ltf_leg_ratio_min=leg_body_pct / 100.0,
-                bo_pct_75=wconf_75_bo / 100.0,
-                move_pct_75=wconf_75_move,
-                bo_pct_125=wconf_125_bo / 100.0,
-                move_pct_125=wconf_125_move,
-                ltf_gap_up_pct=gap_up_min_pct / 100.0,
-                ltf_buffer_pct=test_buffer_pct / 100.0,
-                allow_pause=allow_pause_candle,
-                max_above_pct=wconf_max_above
-            )
-
-            def wconf_work(item):
-                sym, sid = item
-                try:
-                    df_d, called_d = fetch_dhan_daily_incremental(sid, dhan_access_token, w_from_dt, now_dt)
-                    api_hit = bool(called_d)
-                    if df_d is None or len(df_d) < 30:
-                        return sym, api_hit, False, [], None
-                    live = ltp_map.get(sid)
-                    cmp_ = live if live is not None else float(df_d['Close'].iloc[-1])
-                    if cmp_ <= min_cmp:
-                        return sym, api_hit, False, [], None
-
-                    df_w, df_run = build_weekly_bars(df_d)
-                    weekly_zones = extract_weekly_demand_zones(df_w, df_run, cmp_, **w_kw)
-                    if not weekly_zones:
-                        return sym, api_hit, True, [], None
-
-                    # Lossless pre-filter: skip 25m fetch if recent Daily lows never reached any Weekly DZ ceiling
-                    if not can_ltf_window_reach_weekly_zones(df_d, weekly_zones, ltf_from_dt, wconf_max_above):
-                        return sym, api_hit, True, [], None
-
-                    df_25, called_25 = fetch_dhan_intraday_incremental(sid, dhan_access_token, ltf_from_dt, now_dt, interval="25")
-                    api_hit = api_hit or bool(called_25)
-                    hits = detect_ltf_in_weekly_zones(df_25, weekly_zones, sym, cmp_, **ltf_kw)
-                    return sym, api_hit, False, hits, None
-                except Exception as e:
-                    return sym, False, False, [], f"{sym}: {e}"
-
-            progress = st.progress(0.0)
-            status = st.empty()
-            w_state = {"api": 0, "skipped_25m": 0, "hits": [], "errs": []}
-            t0 = time.time()
-            LIMITER.retries = LIMITER.failures = LIMITER.auth_errors = 0
-
-            def wconf_progress(n, res):
-                sym, called, skipped_i25, hits, err = res
-                w_state["api"] += 1 if called else 0
-                w_state["skipped_25m"] += 1 if skipped_i25 else 0
-                w_state["hits"].extend(hits)
-                if err:
-                    w_state["errs"].append(err)
-                if n % 5 == 0 or n == total:
-                    progress.progress(min(1.0, n / total))
-                    status.text(
-                        f"Weekly+LTF scan: {n}/{total} done • {len(w_state['hits'])} matches • "
-                        f"{w_state['skipped_25m']} 25m skipped • {w_state['api']} API downloads • {time.time() - t0:.0f}s"
-                    )
-
-            run_pool(eligible, wconf_work, wconf_progress)
-            msg = (f"Weekly + 75m/125m scan complete in {time.time() - t0:.0f}s: {len(w_state['hits'])} confluence zones "
-                   f"({w_state['api']} API downloads, {w_state['skipped_25m']} stocks skipped 25m via Weekly pre-filter).")
-            if LIMITER.auth_errors:
-                st.error(f"DhanHQ returned {LIMITER.auth_errors} authentication error(s) (HTTP 401/403). Your 24h API Key session may have expired—click **🔑 Login with Dhan API Key** in the left sidebar and retry.")
-            if LIMITER.retries or LIMITER.failures:
-                msg += f" Rate-limit retries: {LIMITER.retries}, failed requests: {LIMITER.failures}."
-            status.success(msg)
-            if w_state["errs"]:
-                st.warning(f"{len(w_state['errs'])} stocks errored, e.g. {w_state['errs'][0]}")
-            st.session_state.weekly_conf_results = pd.DataFrame(w_state["hits"])
-
-    if not st.session_state.weekly_conf_results.empty:
-        df_wconf_all = st.session_state.weekly_conf_results.sort_values(by="Required fall %", ascending=True).reset_index(drop=True)
-        n_w_inside = int((df_wconf_all["_align_cat"] == "Inside Weekly DZ").sum())
-        n_w_above = int((df_wconf_all["_align_cat"] == "Above Weekly Prox").sum())
-        n_75 = int((df_wconf_all["LTF"] == "75m").sum())
-        n_125 = int((df_wconf_all["LTF"] == "125m").sum())
-
-        wk1, wk2, wk3, wk4 = st.columns(4)
-        wk1.markdown(f'<div class="metric-box"><div class="metric-val">{len(df_wconf_all)}</div><div class="metric-lbl">Total Setups ({n_75} 75m / {n_125} 125m)</div></div>', unsafe_allow_html=True)
-        wk2.markdown(f'<div class="metric-box"><div class="metric-val win-text">{n_w_inside}</div><div class="metric-lbl">Inside Weekly DZ</div></div>', unsafe_allow_html=True)
-        wk3.markdown(f'<div class="metric-box"><div class="metric-val">{n_w_above}</div><div class="metric-lbl">0–{wconf_max_above:g}% Above W-Prox</div></div>', unsafe_allow_html=True)
-        wk4.markdown(f'<div class="metric-box"><div class="metric-val">{df_wconf_all.iloc[0]["Gfinance ticket"]} ({df_wconf_all.iloc[0]["Required fall %"]:.2f}%)</div><div class="metric-lbl">Closest to LTF Entry</div></div>', unsafe_allow_html=True)
-
-        wf1, wf2 = st.columns([1.4, 1.0])
-        with wf1:
-            w_align_filter = st.radio(
-                "Filter Alignment",
-                ["All Confluence Setups", "Inside Weekly DZ only", f"0–{wconf_max_above:g}% Above Weekly Prox only"],
-                horizontal=True, key="wconf_align_filter"
-            )
-        with wf2:
-            w_ltf_filter = st.radio(
-                "Filter LTF",
-                ["All", "75m only", "125m only"],
-                horizontal=True, key="wconf_ltf_filter"
-            )
-
-        df_wconf = filter_df_by_zone_age(df_wconf_all, dz_age_filter, dz_age_mode).copy()
-        if w_align_filter == "Inside Weekly DZ only":
-            df_wconf = df_wconf[df_wconf["_align_cat"] == "Inside Weekly DZ"]
-        elif w_align_filter.startswith("0–"):
-            df_wconf = df_wconf[df_wconf["_align_cat"] == "Above Weekly Prox"]
-        if w_ltf_filter == "75m only":
-            df_wconf = df_wconf[df_wconf["LTF"] == "75m"]
-        elif w_ltf_filter == "125m only":
-            df_wconf = df_wconf[df_wconf["LTF"] == "125m"]
-        df_wconf = df_wconf.reset_index(drop=True)
-
-        wconf_cols = [c for c in [
-            "Gfinance ticket", "LTF", "CMP", "Alignment", "Offset vs W-Prox %",
-            "LTF Base Date", "Zone Age", "LTF Proximal", "LTF Distal", "LTF Legout / Move",
-            "Weekly Base Date", "Weekly Proximal", "Weekly Distal", "Weekly Status",
-            "Required fall %"
-        ] if c in df_wconf.columns]
-        wconf_colcfg = {
-            "CMP": st.column_config.NumberColumn("CMP (₹)", format="%.2f"),
-            "Offset vs W-Prox %": st.column_config.NumberColumn("Offset vs W-Prox (%)", format="%.2f"),
-            "LTF Proximal": st.column_config.NumberColumn("LTF Prox (₹)", format="%.2f"),
-            "LTF Distal": st.column_config.NumberColumn("LTF Dist (₹)", format="%.2f"),
-            "Weekly Proximal": st.column_config.NumberColumn("Weekly Prox (₹)", format="%.2f"),
-            "Weekly Distal": st.column_config.NumberColumn("Weekly Dist (₹)", format="%.2f"),
-            "Required fall %": st.column_config.NumberColumn("Required fall (%)", format="%.2f"),
-        }
-
-        st.markdown("### 📋 Weekly + 75m/125m Confluence Watchlist")
-        if not df_wconf.empty:
-            st.dataframe(df_wconf[wconf_cols], column_config=wconf_colcfg, use_container_width=True, height=460, hide_index=True)
-
-            def _wconf_tsv(df_s):
-                sym_c = _col_letter(wconf_cols.index("Gfinance ticket"))
-                cmp_c = _col_letter(wconf_cols.index("CMP"))
-                prox_c = _col_letter(wconf_cols.index("LTF Proximal"))
-                lines = ["\t".join(wconf_cols)]
-                for r_i, r in df_s.iterrows():
-                    rn = r_i + 2
-                    vals = []
-                    for col in wconf_cols:
-                        if col == "CMP":
-                            vals.append(f'=GOOGLEFINANCE({sym_c}{rn}, "price")')
-                        elif col == "Required fall %":
-                            vals.append(f"=({cmp_c}{rn}-{prox_c}{rn})/{cmp_c}{rn}")
-                        else:
-                            vals.append(str(r[col]))
-                    lines.append("\t".join(vals))
-                return "\n".join(lines)
-
-            wdl1, wdl2 = st.columns(2)
-            with wdl1:
-                st.download_button(
-                    "📥 Download Weekly+LTF Confluence CSV",
-                    data=df_wconf[wconf_cols].to_csv(index=False).encode("utf-8"),
-                    file_name=f"Dhan_Weekly_LTF_DZ_{selected_universe.split()[0]}_{datetime.now().strftime('%Y-%m-%d')}.csv",
-                    mime="text/csv", use_container_width=True
-                )
-            with wdl2:
-                st.download_button(
-                    "📋 Download Google Sheets TSV (Weekly+LTF)",
-                    data=_wconf_tsv(df_wconf),
-                    file_name="Dhan_Weekly_LTF_GoogleSheets.tsv",
-                    mime="text/tab-separated-values", use_container_width=True
-                )
-        else:
-            st.info("No setups match the selected filters.")
-    else:
-        st.info("Select your Stock Universe in the sidebar and click **'🌊 Scan Weekly + 75m/125m Confluence'**.")
-
-# =============================================================
-# TAB 5: STRATEGY BACKTESTER (125m, Daily, Weekly, Monthly DZs)
-# =============================================================
-with tab_bt:
-    st.subheader("🧪 Demand Zone Backtester (125m, Daily, Weekly & Monthly)")
-    st.caption(
-        f"Universe: **{selected_universe}** (CMP > ₹{min_cmp:.0f}) • Zero Look-Ahead Point-in-Time Confirmation • "
-        f"Custom DZ Settings, Entry-Time Zone Age Filter & Toggleable Wilder RSI Filter"
-    )
-
-    # ---------------------------------------------------------
-    # STEP 1: TIMEFRAME & DESIRED DEMAND ZONE SETTINGS
-    # ---------------------------------------------------------
-    st.markdown("#### 1️⃣ Timeframe & Desired Demand Zone (DZ) Settings")
-    tf_c1, tf_c2, tf_c3, tf_c4 = st.columns([1.3, 1.1, 1.0, 1.1])
-    with tf_c1:
-        bt_tf = st.selectbox("Backtest Timeframe", BT_TIMEFRAMES, index=1, key="bt_tf_select")
-    _tf_def = BT_TF_DEFAULTS[bt_tf]
-    _tf_slug = bt_tf.split()[0]
-
-    with tf_c2:
-        bt_lookback = st.selectbox(
-            f"Pre-Entry History Lookback ({_tf_def['lookback_unit']})",
-            _tf_def["lookback_opts"],
-            index=0,
-            format_func=lambda x: f"{x} {_tf_def['lookback_unit']}",
-            key=f"bt_lb_{_tf_slug}",
-            help="How far back before 'Entry From Date' to search for Demand Zone formations."
-        )
-    with tf_c3:
-        bt_max_bases = st.selectbox(
-            "Max Base Candles", [1, 2, 3],
-            index=[1, 2, 3].index(_tf_def["max_bases"]),
-            key=f"bt_max_bases_{_tf_slug}"
-        )
-    with tf_c4:
-        bt_min_legouts = st.selectbox(
-            "Min Leg-Out Candles", [1, 2, 3],
-            index=[1, 2, 3].index(_tf_def["min_legouts"]),
-            key=f"bt_min_lo_{_tf_slug}"
-        )
-
-    dz_r1 = st.columns(5)
-    with dz_r1[0]:
-        bt_base_body_pct = st.number_input("Base Body < %", min_value=5.0, max_value=80.0, value=_tf_def["base_pct"], step=5.0, key=f"bt_base_{_tf_slug}")
-    with dz_r1[1]:
-        bt_legin_body_pct = st.number_input("Leg-In Body > %", min_value=20.0, max_value=95.0, value=_tf_def["legin_pct"], step=5.0, key=f"bt_li_{_tf_slug}")
-    with dz_r1[2]:
-        bt_legout_body_pct = st.number_input("Leg-Out Body > %", min_value=20.0, max_value=95.0, value=_tf_def["legout_pct"], step=5.0, key=f"bt_lo_{_tf_slug}")
-    with dz_r1[3]:
-        bt_size_ratio_pct = st.number_input("Leg-In / Leg-Out Size ≥ %", min_value=0.0, max_value=100.0, value=_tf_def["size_ratio_pct"], step=5.0, key=f"bt_sz_{_tf_slug}")
-    with dz_r1[4]:
-        bt_bo_pct = st.number_input("Breakout Clearance ≥ %", min_value=0.0, max_value=10.0, value=_tf_def["bo_pct"], step=0.25, key=f"bt_bo_{_tf_slug}")
-
-    dz_r2 = st.columns(5)
-    with dz_r2[0]:
-        bt_move_pct = st.number_input("Min Leg-Out Move ≥ %", min_value=0.5, max_value=50.0, value=_tf_def["move_pct"], step=0.5, key=f"bt_mov_{_tf_slug}")
-    with dz_r2[1]:
-        bt_gap_up_pct = st.number_input("Gap-Up Leg-Out ≥ % (0=Off)", min_value=0.0, max_value=10.0, value=_tf_def["gap_up_pct"], step=0.25, key=f"bt_gap_{_tf_slug}")
-    with dz_r2[2]:
-        bt_touch_buf_pct = st.number_input("Proximal Touch Buffer %", min_value=0.0, max_value=2.0, value=_tf_def["buffer_pct"], step=0.05, key=f"bt_buf_{_tf_slug}")
-    with dz_r2[3]:
-        bt_sl_buf_pct = st.number_input("SL Buffer Beyond Distal %", min_value=0.0, max_value=5.0, value=_tf_def["sl_buf_pct"], step=0.25, key=f"bt_slbuf_{_tf_slug}")
-    with dz_r2[4]:
-        bt_allow_pause = st.selectbox("Allow 1 Pause Base Candle", [True, False], index=0, key=f"bt_pause_{_tf_slug}")
-
-    # ---------------------------------------------------------
-    # STEP 2: TRADE DIRECTION, ZONE AGE AT ENTRY & LONG / SHORT RSI FILTERS
-    # ---------------------------------------------------------
-    st.markdown("---")
-    st.markdown("#### 2️⃣ Trade Direction, Zone Age at Entry & Dedicated Long / Short RSI Filters")
-
-    dir_c1, dir_c2 = st.columns([1.5, 1.5])
-    with dir_c1:
-        bt_trade_dir = st.radio(
-            "Trade Direction",
-            BT_TRADE_DIRECTIONS,
-            index=0,
-            horizontal=True,
-            key="bt_trade_dir",
-            help="Run Long Only (Demand Zones), Short Only (Supply Zones), or Both Long & Short with independent RSI & Age filters."
-        )
-    with dir_c2:
-        exec_chk1, exec_chk2, exec_chk3 = st.columns(3)
-        with exec_chk1:
-            bt_no_overlap = st.checkbox("No overlapping trades", value=True, key="bt_no_overlap")
-        with exec_chk2:
-            bt_exclude_special = st.checkbox("Skip weekend/Muhurat", value=True, key="bt_no_muhurat")
-        with exec_chk3:
-            bt_intraday_drill = st.checkbox(
-                "5m/1m precision fills",
-                value=_tf_def["default_intraday_drill"],
-                key=f"bt_drill_{_tf_slug}",
-                help="Recommended ON for 125m; keep OFF for fast multi-year Weekly/Monthly backtests from Daily cache."
-            )
-
-    long_active = bt_trade_dir != "Short Only (Supply Zones)"
-    short_active = bt_trade_dir != "Long Only (Demand Zones)"
-
-    col_long_flt, col_short_flt = st.columns(2)
-
-    # --- LEFT CARD: LONG TRADES (DEMAND ZONES) FILTER ---
-    with col_long_flt:
-        with st.container(border=True):
-            st.markdown("##### 🟢 Long Trades Filter (Demand Zones)")
-            lc1, lc2 = st.columns(2)
-            with lc1:
-                bt_age_choice = st.selectbox(
-                    "Age of DZ at Time of Entry",
-                    DZ_AGE_OPTIONS,
-                    index=0,
-                    disabled=not long_active,
-                    key="bt_entry_age_choice",
-                    help="Measured strictly on the entry date: (Entry Date − Base End Date)."
-                )
-            with lc2:
-                if bt_age_choice not in ("All Ages", "More than 1 Year Old"):
-                    bt_age_mode = st.selectbox(
-                        "Long Age Match Mode",
-                        DZ_AGE_MODES,
-                        index=0,
-                        disabled=not long_active,
-                        key="bt_entry_age_mode",
-                        help="Choose whether e.g. '3 Months Old' means ≤ 3 mo, exact 2–3 mo bucket, or ≥ 3 mo."
-                    )
-                else:
-                    bt_age_mode = DZ_AGE_MODES[0]
-                    st.caption("All zone ages included." if bt_age_choice == "All Ages" else "Includes zones > 365 days old at entry.")
-
-            bt_rsi_enabled = st.toggle(
-                "Enable Long RSI Filter",
-                value=False,
-                disabled=not long_active,
-                key="bt_rsi_toggle",
-                help="Turn ON to filter Long (DZ) entries by Wilder RSI on the last completed bar strictly before entry (zero look-ahead)."
-            )
-            lr1, lr2, lr3 = st.columns([1.0, 1.35, 0.85])
-            with lr1:
-                bt_rsi_cond = st.selectbox(
-                    "Long RSI",
-                    RSI_CONDITION_OPTIONS,
-                    index=1,  # default "> 60"
-                    disabled=not (long_active and bt_rsi_enabled),
-                    key="bt_rsi_cond"
-                )
-            with lr2:
-                bt_rsi_tf = st.selectbox(
-                    "Long RSI Timeframe",
-                    ["Same as Backtest TF", "Daily (1D)", "Weekly (1W)", "Monthly (1M)"],
-                    index=0,
-                    disabled=not (long_active and bt_rsi_enabled),
-                    key="bt_rsi_tf"
-                )
-            with lr3:
-                bt_rsi_period = st.number_input(
-                    "Period",
-                    min_value=2, max_value=50, value=14, step=1,
-                    disabled=not (long_active and bt_rsi_enabled),
-                    key="bt_rsi_period"
-                )
-
-    # --- RIGHT CARD: DEDICATED SHORT TRADES (SUPPLY ZONES) FILTER ---
-    with col_short_flt:
-        with st.container(border=True):
-            st.markdown("##### 🔴 Short Trades Filter (Supply Zones)")
-            if not short_active:
-                st.caption("Select **Short Only (Supply Zones)** or **Both Long & Short (DZ & SZ)** above to activate Short trade filtering.")
-
-            sc1, sc2 = st.columns(2)
-            with sc1:
-                short_age_opts = (["Same as Long"] + DZ_AGE_OPTIONS) if long_active else DZ_AGE_OPTIONS
-                bt_short_age_choice = st.selectbox(
-                    "Age of SZ at Time of Entry",
-                    short_age_opts,
-                    index=0,
-                    disabled=not short_active,
-                    key=f"bt_short_age_choice_{'both' if long_active else 'only'}",
-                    help="Dedicated zone age filter for Short Supply Zone entries (or match Long DZ age)."
-                )
-            with sc2:
-                if bt_short_age_choice not in ("Same as Long", "All Ages", "More than 1 Year Old"):
-                    bt_short_age_mode = st.selectbox(
-                        "Short Age Match Mode",
-                        DZ_AGE_MODES,
-                        index=0,
-                        disabled=not short_active,
-                        key="bt_short_age_mode",
-                        help="Choose whether e.g. '3 Months Old' means ≤ 3 mo, exact 2–3 mo bucket, or ≥ 3 mo."
-                    )
-                else:
-                    bt_short_age_mode = DZ_AGE_MODES[0]
-                    if short_active:
-                        _sc_txt = (
-                            "Matches Long DZ age setting." if bt_short_age_choice == "Same as Long"
-                            else ("All zone ages included." if bt_short_age_choice == "All Ages" else "Includes zones > 365 days old at entry.")
-                        )
-                        st.caption(_sc_txt)
-
-            bt_short_rsi_enabled = st.toggle(
-                "Enable Short RSI Filter",
-                value=False,
-                disabled=not short_active,
-                key="bt_short_rsi_toggle",
-                help="Turn ON to filter Short (Supply Zone) entries by Wilder RSI on the last completed bar strictly before entry (zero look-ahead)."
-            )
-            sr1, sr2, sr3 = st.columns([1.0, 1.35, 0.85])
-            with sr1:
-                bt_short_rsi_cond = st.selectbox(
-                    "Short RSI",
-                    SHORT_RSI_CONDITION_OPTIONS,
-                    index=1,  # default "< 40"
-                    disabled=not (short_active and bt_short_rsi_enabled),
-                    key="bt_short_rsi_cond"
-                )
-            with sr2:
-                bt_short_rsi_tf = st.selectbox(
-                    "Short RSI Timeframe",
-                    ["Same as Backtest TF", "Daily (1D)", "Weekly (1W)", "Monthly (1M)"],
-                    index=0,
-                    disabled=not (short_active and bt_short_rsi_enabled),
-                    key="bt_short_rsi_tf"
-                )
-            with sr3:
-                bt_short_rsi_period = st.number_input(
-                    "Period",
-                    min_value=2, max_value=50, value=14, step=1,
-                    disabled=not (short_active and bt_short_rsi_enabled),
-                    key="bt_short_rsi_period"
-                )
-
-    # ---------------------------------------------------------
-    # STEP 3: ENTRY WINDOW, RISK, EXIT STRATEGY & RUN
-    # ---------------------------------------------------------
-    st.markdown("---")
-    st.markdown("#### 3️⃣ Entry Date Window, Risk & Exit Strategy")
-    ex_c1, ex_c2, ex_c3, ex_c4 = st.columns([1.15, 1.35, 1.25, 1.25])
-    with ex_c1:
-        bt_risk = st.number_input("Risk Per Trade (₹)", min_value=500, max_value=1000000, value=5000, step=500, key="bt_risk")
-        bt_deduct_charges = st.checkbox(
-            "Deduct Dhan Charges (MIS / Delivery)", value=True, key="bt_charges",
-            help="Same-day trades deduct Dhan Intraday MIS charges; multi-day Longs automatically apply Equity Delivery charges (₹0 brokerage + 0.1% STT)."
-        )
-        bt_slippage = st.number_input("Slippage % per leg", min_value=0.0, max_value=1.0, value=0.0, step=0.02, key="bt_slip")
-    with ex_c2:
-        exit_options = [
-            "1:1 Target",
-            "1:2 Target",
-            "1:3 Target",
-            "Custom Fixed RR",
-            "Zone-width RR (1:3 narrow, 1:2 wide)",
-            "1:2 or Exit at End of Day",
-            "Zone-width RR (1:3 narrow, 1:2 wide) or Exit at End of Day",
-            "Custom Fixed RR or Exit at End of Day",
-        ]
-        bt_exit_strategy = st.selectbox(
-            "Exit / Target Strategy",
-            exit_options,
-            index=_tf_def["default_exit_idx"] if bt_tf != "125-Min (125m)" else 5,
-            key=f"bt_exit_{_tf_slug}"
-        )
-        bt_custom_rr = st.number_input(
-            "Custom Target RR (1:X)", min_value=0.5, max_value=15.0, value=3.0, step=0.25,
-            disabled=not bt_exit_strategy.startswith("Custom Fixed RR"),
-            key="bt_custom_rr"
-        )
-        bt_zone_thr = st.number_input(
-            "Zone Width Threshold % (Zone-width RR)", min_value=0.1, value=2.0, step=0.25,
-            disabled=not bt_exit_strategy.startswith("Zone-width RR"),
-            key="bt_zone_thr"
-        )
-    with ex_c3:
-        is_eod_ui = bt_exit_strategy.endswith("End of Day")
-        bt_eod_sq = st.selectbox(
-            "MIS Square-Off Time (EOD strategies)",
-            ["15:10", "15:15", "15:20", "15:30 (Market Close)"],
-            index=1, disabled=not is_eod_ui, key="bt_eod_sq"
-        )
-        bt_eod_cut = st.selectbox(
-            "Latest Allowed Entry (EOD strategies)",
-            ["12:30", "14:00", "14:30", "14:45", "15:00", "No Cutoff"],
-            index=3, disabled=not is_eod_ui, key="bt_eod_cut"
-        )
-        bt_before_1230 = st.checkbox(
-            "125m: entries before 12:30 PM only", value=False,
-            disabled=(bt_tf != "125-Min (125m)"), key="bt_before_1230"
-        )
-    with ex_c4:
-        bt_date_mode = st.radio("Entry Date Mode", ["Date Range", "Specific Date"], horizontal=True, key="bt_date_mode")
-        today_dt = get_ist_now().date()
-        def_days = _tf_def["default_range_days"]
-        if bt_date_mode == "Specific Date":
-            spec_dt = st.date_input("Entry Date", value=today_dt - timedelta(days=5), max_value=today_dt, key="bt_spec_date")
-            if isinstance(spec_dt, tuple):
-                spec_dt = spec_dt[0] if spec_dt else today_dt
-            if spec_dt is None:
-                spec_dt = today_dt
-            entry_start = datetime.combine(spec_dt, datetime.min.time())
-            entry_end = datetime.combine(spec_dt, datetime.max.time())
-        else:
-            s_dt = st.date_input("Entry From Date", value=today_dt - timedelta(days=def_days), max_value=today_dt, key=f"bt_start_{_tf_slug}")
-            e_dt = st.date_input("Entry To Date", value=today_dt, max_value=today_dt, key="bt_end_date")
-            if s_dt is None:
-                s_dt = today_dt - timedelta(days=def_days)
-            if e_dt is None:
-                e_dt = today_dt
-            entry_start = datetime.combine(s_dt, datetime.min.time())
-            entry_end = datetime.combine(e_dt, datetime.max.time())
-
-    _dir_short_lbl = bt_trade_dir.split("(")[0].strip()
-    run_bt = st.button(f"🔬 Run {bt_tf} Backtest — {_dir_short_lbl}", type="primary", use_container_width=True, key="run_bt_btn")
-
-    if run_bt:
-        if not dhan_client_id or not dhan_access_token:
-            st.error("Please log in using **🔑 Login with Dhan API Key** in the left sidebar first.")
-        elif entry_start > entry_end:
-            st.error("'Entry From Date' cannot be after 'Entry To Date'.")
-        else:
-            scan_universe = mapped_stocks[:max_stocks]
-            sec_ids = [sid for _, sid in scan_universe]
-            with st.spinner("Pre-filtering stocks by CMP via DhanHQ MarketFeed..."):
-                ltp_map = fetch_dhan_ltp_batch(sec_ids, dhan_client_id, dhan_access_token)
-            eligible = eligible_by_price(scan_universe, ltp_map, min_cmp)
-            total = max(1, len(eligible))
-
-            def bt_work(item):
-                sym, sid = item
-                try:
-                    trades, called = backtest_dz_symbol(
-                        sym, sid, dhan_access_token, bt_tf, entry_start, entry_end,
-                        min_price=min_cmp, lookback_val=bt_lookback, max_bases=bt_max_bases,
-                        base_ratio_max=bt_base_body_pct / 100.0,
-                        legin_ratio_min=bt_legin_body_pct / 100.0,
-                        legout_ratio_min=bt_legout_body_pct / 100.0,
-                        legin_size_ratio=bt_size_ratio_pct / 100.0,
-                        bo_pct=bt_bo_pct / 100.0, min_move_pct=bt_move_pct,
-                        min_legouts=bt_min_legouts, gap_up_pct=bt_gap_up_pct / 100.0,
-                        buffer_pct=bt_touch_buf_pct / 100.0, allow_pause=bt_allow_pause,
-                        trade_direction=bt_trade_dir,
-                        age_choice=bt_age_choice, age_mode=bt_age_mode,
-                        rsi_enabled=bt_rsi_enabled, rsi_condition=bt_rsi_cond,
-                        rsi_tf_choice=bt_rsi_tf, rsi_period=int(bt_rsi_period),
-                        short_age_choice=bt_short_age_choice, short_age_mode=bt_short_age_mode,
-                        short_rsi_enabled=bt_short_rsi_enabled, short_rsi_condition=bt_short_rsi_cond,
-                        short_rsi_tf_choice=bt_short_rsi_tf, short_rsi_period=int(bt_short_rsi_period),
-                        risk_per_trade=bt_risk, exit_strategy_choice=bt_exit_strategy,
-                        custom_rr=bt_custom_rr, zone_width_thr_pct=bt_zone_thr,
-                        sl_buffer_pct=bt_sl_buf_pct / 100.0,
-                        use_intraday_drilldown=bt_intraday_drill,
-                        no_overlapping_trades=bt_no_overlap,
-                        exclude_special_sessions=bt_exclude_special,
-                        entry_before_1230=bt_before_1230,
-                        eod_square_off_str=bt_eod_sq, latest_eod_entry_str=bt_eod_cut,
-                        deduct_charges=bt_deduct_charges, slippage_pct=bt_slippage
-                    )
-                    return sym, called, trades, None
-                except Exception as e:
-                    return sym, False, [], f"{sym}: {e}"
-
-            progress = st.progress(0.0)
-            status = st.empty()
-            bt_state = {"api": 0, "trades": [], "errs": []}
-            t0 = time.time()
-            LIMITER.retries = LIMITER.failures = LIMITER.auth_errors = 0
-
-            def bt_progress(n, res):
-                sym, called, trades, err = res
-                bt_state["api"] += 1 if called else 0
-                bt_state["trades"].extend(trades)
-                if err:
-                    bt_state["errs"].append(err)
-                if n % 5 == 0 or n == total:
-                    progress.progress(min(1.0, n / total))
-                    status.text(f"Backtest ({bt_tf}): {n}/{total} stocks • {len(bt_state['trades'])} trades • {bt_state['api']} API downloads • {time.time() - t0:.0f}s")
-
-            run_pool(eligible, bt_work, bt_progress)
-            msg = (f"Backtest ({bt_tf}) complete in {time.time() - t0:.0f}s: {len(bt_state['trades'])} trades "
-                   f"({bt_state['api']} downloaded, {len(eligible) - bt_state['api']} from cache).")
-            if LIMITER.auth_errors:
-                st.error(f"DhanHQ returned {LIMITER.auth_errors} authentication error(s) (HTTP 401/403). Your 24h API Key session may have expired—click **🔑 Login with Dhan API Key** in the left sidebar and retry.")
-            if LIMITER.retries or LIMITER.failures:
-                msg += f" Rate-limit retries: {LIMITER.retries}, failed requests: {LIMITER.failures}."
-            status.success(msg)
-            if bt_state["errs"]:
-                st.warning(f"{len(bt_state['errs'])} stocks errored, e.g. {bt_state['errs'][0]}")
-            st.session_state.bt_results = pd.DataFrame(bt_state["trades"])
-
-    # ---------------------------------------------------------
-    # STEP 4: RESULTS SUMMARY, AGE BREAKDOWN & TRADE LEDGER
-    # ---------------------------------------------------------
-    if not st.session_state.bt_results.empty:
-        df_bt = st.session_state.bt_results
-
-        total_trades = len(df_bt)
-        successful_trades = int(df_bt["Status"].str.startswith("Successful").sum())
-        unsuccessful_trades = int(df_bt["Status"].str.startswith("Unsuccessful").sum())
-        open_trades = int(df_bt["Status"].str.startswith("Open").sum())
-        other_trades = total_trades - successful_trades - unsuccessful_trades - open_trades
-        gross_pnl_total = float(df_bt["Gross P&L (₹)"].sum()) if "Gross P&L (₹)" in df_bt.columns else float(df_bt["Net P&L (₹)"].sum())
-        total_charges = float(df_bt["Charges (₹)"].sum()) if "Charges (₹)" in df_bt.columns else 0.0
-        total_pnl = float(df_bt["Net P&L (₹)"].sum())
-        win_rate_all = round(100.0 * successful_trades / (successful_trades + unsuccessful_trades), 1) if (successful_trades + unsuccessful_trades) else 0.0
-        pnl_class = "win-text" if total_pnl >= 0 else "loss-text"
-
-        s1, s2, s3, s4, s5, s6 = st.columns(6)
-        s1.markdown(f'<div class="metric-box"><div class="metric-val">{total_trades}</div><div class="metric-lbl">Total Trades</div></div>', unsafe_allow_html=True)
-        s2.markdown(f'<div class="metric-box"><div class="metric-val win-text">{successful_trades} ({win_rate_all}%)</div><div class="metric-lbl">Successful</div></div>', unsafe_allow_html=True)
-        s3.markdown(f'<div class="metric-box"><div class="metric-val loss-text">{unsuccessful_trades}</div><div class="metric-lbl">Unsuccessful</div></div>', unsafe_allow_html=True)
-        s4.markdown(f'<div class="metric-box"><div class="metric-val">{open_trades}</div><div class="metric-lbl">Still Open</div></div>', unsafe_allow_html=True)
-        s5.markdown(f'<div class="metric-box"><div class="metric-val">₹{total_charges:,.2f}</div><div class="metric-lbl">Est. Charges</div></div>', unsafe_allow_html=True)
-        s6.markdown(f'<div class="metric-box"><div class="metric-val {pnl_class}">₹{total_pnl:,.2f}</div><div class="metric-lbl">Net Profit / Loss</div></div>', unsafe_allow_html=True)
-
-        cap_parts = [f"Gross P&L: **₹{gross_pnl_total:,.2f}**"]
-        if other_trades > 0:
-            cap_parts.append(f"Skipped / Breakeven / Unverified: **{other_trades}** (not counted as Open)")
-        st.caption(" • ".join(cap_parts))
-
-        def _bt_breakdown(df_in, col_name, title):
-            rows = []
-            for grp_val, g in df_in.groupby(col_name, sort=False):
-                w = int(g["Status"].str.startswith("Successful").sum())
-                lo = int(g["Status"].str.startswith("Unsuccessful").sum())
-                op = int(g["Status"].str.startswith("Open").sum())
-                sk = len(g) - w - lo - op
-                rows.append({
-                    col_name: grp_val, "Trades": len(g), "Successful": w, "Unsuccessful": lo,
-                    "Still Open": op, "Skipped/Other": sk,
-                    "Win rate % (closed)": round(100.0 * w / (w + lo), 1) if (w + lo) else 0.0,
-                    "Gross P&L (₹)": round(float(g["Gross P&L (₹)"].sum()), 2),
-                    "Charges (₹)": round(float(g["Charges (₹)"].sum()), 2),
-                    "Net P&L (₹)": round(float(g["Net P&L (₹)"].sum()), 2)
-                })
-            st.markdown(f"#### {title}")
-            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-
-        if "Side" in df_bt.columns and df_bt["Side"].nunique() > 1:
-            _bt_breakdown(df_bt, "Side", "Long vs Short")
-
-        if "_age_days" in df_bt.columns:
-            _age_bins = pd.cut(
-                df_bt["_age_days"],
-                bins=[-1, 30, 91, 182, 365, 100000],
-                labels=["≤ 1 Month", "1–3 Months", "3–6 Months", "6–12 Months", "> 1 Year"]
-            )
-            df_age_grp = df_bt.assign(**{"DZ Age Bucket": _age_bins.astype(str)})
-            if df_age_grp["DZ Age Bucket"].nunique() > 1:
-                _bt_breakdown(df_age_grp, "DZ Age Bucket", "Performance by Zone Age at Entry")
-
-        n_unv = int(df_bt["Status"].str.startswith("Unverified").sum())
-        if n_unv:
-            st.warning(f"{n_unv} trade(s) could not be verified on 5-minute data (shown with ₹0 P&L).")
-
-        st.markdown("### 📜 Backtest Trade Ledger")
-        display_cols = [c for c in df_bt.columns if not c.startswith("_")]
-        df_bt_disp = df_bt[display_cols]
-
-        bt_cfg = {
-            "Entry (Proximal)": st.column_config.NumberColumn("Entry (₹)", format="%.2f"),
-            "Distal": st.column_config.NumberColumn("Distal (₹)", format="%.2f"),
-            "Stop Loss": st.column_config.NumberColumn("SL (₹)", format="%.2f"),
-            "Target": st.column_config.NumberColumn("Target (₹)", format="%.2f"),
-            "Zone Width %": st.column_config.NumberColumn("Zone Width (%)", format="%.2f"),
-            "Exit Price": st.column_config.NumberColumn("Exit (₹)", format="%.2f"),
-            "Gross P&L (₹)": st.column_config.NumberColumn("Gross P&L (₹)", format="%.2f"),
-            "Charges (₹)": st.column_config.NumberColumn("Charges (₹)", format="%.2f"),
-            "Net P&L (₹)": st.column_config.NumberColumn("Net P&L (₹)", format="%.2f"),
-        }
-        for c_nm in display_cols:
-            if c_nm.startswith("RSI(") or c_nm == "RSI at Entry":
-                bt_cfg[c_nm] = st.column_config.NumberColumn(c_nm, format="%.2f")
-
-        if len(df_bt_disp) <= MAX_STYLED_ROWS:
-            _style_fn = (
-                lambda v: "color: #10b981; font-weight: bold;" if "Successful" in str(v) and "Unsuccessful" not in str(v)
-                else ("color: #ef4444; font-weight: bold;" if "Unsuccessful" in str(v) else "")
-            )
-            styler = df_bt_disp.style
-            shown = styler.map(_style_fn, subset=["Status"]) if hasattr(styler, "map") else styler.applymap(_style_fn, subset=["Status"])
-        else:
-            shown = df_bt_disp
-            st.caption(f"Row colouring disabled for large ledgers (> {MAX_STYLED_ROWS} rows) to keep the page fast.")
-
-        st.dataframe(shown, column_config=bt_cfg, use_container_width=True, height=460, hide_index=True)
-
-        st.download_button(
-            "📥 Download Backtest Ledger CSV",
-            data=df_bt_disp.to_csv(index=False).encode('utf-8'),
-            file_name=f"Dhan_DZ_Backtest_{_tf_slug}_{selected_universe.split()[0]}_{datetime.now().strftime('%Y-%m-%d')}.csv",
-            mime="text/csv", use_container_width=True, key="dl_bt_csv"
-        )
-    else:
-        st.info("Set your desired **Demand Zone settings**, **Age at Entry**, and optional **RSI filter** above, then click **'🔬 Run Demand Zone Backtest'**.")
+        with tf_f3:
+            state_opts = ["All Intact Tested", "Inside Zone Now", "Rejected (Below Prox)" if _is_short else "Bounced (Above Prox)"]
+            t_state_f
