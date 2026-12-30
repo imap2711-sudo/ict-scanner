@@ -807,21 +807,21 @@ def _mk_rules(mb, bp, li, lo, sz, bo, mv, gp):
 
 
 TF_CONFIG = {
-    "75-Min (75m)":     {"kind": "75m", "is_intraday": True, "unit": "Days", "lookback_opts": [90, 180, 365], "within_pct": 2.0, "default_recent_test": "Last 15 Days",
+    "75-Min (75m)":     {"kind": "75m", "is_intraday": True, "unit": "Days", "lookback_opts": [90, 180, 365], "within_pct": 2.0,
                          "ap": _mk_rules(2, 40.0, 65.0, 65.0, 50.0, 0.5, 3.0, 1.5), "a": _mk_rules(3, 55.0, 45.0, 50.0, 25.0, 0.25, 3.0, 1.0)},
-    "125-Min (125m)":   {"kind": "125m", "is_intraday": True, "unit": "Days", "lookback_opts": [90, 180, 365], "within_pct": 2.0, "default_recent_test": "Last 15 Days",
+    "125-Min (125m)":   {"kind": "125m", "is_intraday": True, "unit": "Days", "lookback_opts": [90, 180, 365], "within_pct": 2.0,
                          "ap": _mk_rules(2, 40.0, 65.0, 65.0, 50.0, 0.5, 3.5, 1.5), "a": _mk_rules(3, 55.0, 45.0, 50.0, 25.0, 0.25, 3.5, 1.0)},
-    "Daily (1D)":       {"kind": "daily", "is_intraday": False, "unit": "Years", "lookback_opts": [3, 5, 1, 10], "within_pct": 3.0, "default_recent_test": "Last 15 Days",
+    "Daily (1D)":       {"kind": "daily", "is_intraday": False, "unit": "Years", "lookback_opts": [3, 5, 1, 10], "within_pct": 3.0,
                          "ap": _mk_rules(2, 40.0, 65.0, 65.0, 50.0, 1.0, 7.0, 1.5), "a": _mk_rules(3, 55.0, 45.0, 50.0, 25.0, 0.25, 7.0, 1.0)},
-    "Weekly (1W)":      {"kind": "weekly", "is_intraday": False, "unit": "Years", "lookback_opts": [5, 3, 10, 2], "within_pct": 5.0, "default_recent_test": "Last 30 Days",
+    "Weekly (1W)":      {"kind": "weekly", "is_intraday": False, "unit": "Years", "lookback_opts": [5, 3, 10, 2], "within_pct": 5.0,
                          "ap": _mk_rules(2, 45.0, 55.0, 60.0, 40.0, 2.0, 10.0, 1.5), "a": _mk_rules(3, 55.0, 40.0, 48.0, 20.0, 0.5, 10.0, 1.0)},
-    "Monthly (1M)":     {"kind": "monthly", "is_intraday": False, "unit": "Years", "lookback_opts": [10, 15, 5, 20], "within_pct": 7.0, "default_recent_test": "Last 30 Days",
+    "Monthly (1M)":     {"kind": "monthly", "is_intraday": False, "unit": "Years", "lookback_opts": [10, 15, 5, 20], "within_pct": 7.0,
                          "ap": _mk_rules(2, 50.0, 50.0, 55.0, 35.0, 1.0, 8.0, 1.5), "a": _mk_rules(3, 60.0, 38.0, 45.0, 20.0, 0.25, 8.0, 1.0)},
-    "Quarterly (1Q)":   {"kind": "quarterly", "is_intraday": False, "unit": "Years", "lookback_opts": [15, 20, 10, 25], "within_pct": 10.0, "default_recent_test": "Last 60 Days",
+    "Quarterly (1Q)":   {"kind": "quarterly", "is_intraday": False, "unit": "Years", "lookback_opts": [15, 20, 10, 25], "within_pct": 10.0,
                          "ap": _mk_rules(2, 50.0, 50.0, 55.0, 35.0, 1.0, 12.0, 1.5), "a": _mk_rules(3, 60.0, 38.0, 45.0, 20.0, 0.25, 12.0, 1.0)},
-    "Half-Yearly (6M)": {"kind": "half_yearly", "is_intraday": False, "unit": "Years", "lookback_opts": [20, 25, 15, 10], "within_pct": 12.0, "default_recent_test": "Last 60 Days",
+    "Half-Yearly (6M)": {"kind": "half_yearly", "is_intraday": False, "unit": "Years", "lookback_opts": [20, 25, 15, 10], "within_pct": 12.0,
                          "ap": _mk_rules(2, 50.0, 50.0, 55.0, 35.0, 1.0, 15.0, 1.5), "a": _mk_rules(3, 60.0, 38.0, 45.0, 20.0, 0.25, 15.0, 1.0)},
-    "Yearly (1Y)":      {"kind": "yearly", "is_intraday": False, "unit": "Years", "lookback_opts": [25, 20, 15, 30], "within_pct": 15.0, "default_recent_test": "Last 90 Days",
+    "Yearly (1Y)":      {"kind": "yearly", "is_intraday": False, "unit": "Years", "lookback_opts": [25, 20, 15, 30], "within_pct": 15.0,
                          "ap": _mk_rules(2, 50.0, 50.0, 55.0, 35.0, 1.0, 20.0, 1.5), "a": _mk_rules(3, 60.0, 38.0, 45.0, 20.0, 0.25, 20.0, 1.0)},
 }
 
@@ -832,10 +832,7 @@ DZ_AGE_OPTIONS = (
 )
 DZ_AGE_MONTH_MAP = {opt: i for i, opt in enumerate(DZ_AGE_OPTIONS[1:13], 1)}
 DZ_AGE_MODES = ["Up to selected age (≤ X mo)", "Exact age bucket ((X-1)–X mo)", "At least selected age (≥ X mo)"]
-RECENT_TEST_WINDOWS = {
-    "Last 5 Days": 5, "Last 10 Days": 10, "Last 15 Days": 15, "Last 30 Days": 30,
-    "Last 60 Days": 60, "Last 90 Days": 90, "All Tested (Intact)": None,
-}
+MAX_TOUCH_DAYS = 5
 
 
 def format_zone_age(age_days):
@@ -1059,7 +1056,7 @@ def _grade_a_reason(p, ap):
 
 
 def detect_live_zones(df_primary, symbol, cmp, tf_kind, side, min_price, ap_rules, a_rules,
-                      include_grade_a=True, buffer_pct=0.0025, allow_pause=True, strict_wick_break=False):
+                      include_grade_a=True, buffer_pct=0.0025, allow_pause=True, strict_wick_break=True):
     if df_primary is None or df_primary.empty or pd.isna(cmp) or cmp <= min_price:
         return [], []
 
@@ -1094,7 +1091,7 @@ def detect_live_zones(df_primary, symbol, cmp, tf_kind, side, min_price, ap_rule
     if not cands:
         return [], []
 
-    # Mirror space: sign = +1 for Long (DZ), -1 for Short (SZ) so break/touch checks share one clean path
+    # Mirror space: sign = +1 for Long (DZ), -1 for Short (SZ) so breach/touch checks share one clean path
     sgn = -1.0 if is_short else 1.0
     m_lo = (-h if is_short else l)
     m_cl = (-c if is_short else c)
@@ -1107,7 +1104,13 @@ def detect_live_zones(df_primary, symbol, cmp, tf_kind, side, min_price, ap_rule
     today_str = today.strftime("%Y-%m-%d")
     ts_fmt = "%Y-%m-%d %H:%M" if is_intra else "%Y-%m-%d"
     req_col = "Required rise %" if is_short else "Required fall %"
-    untested, tested = [], []
+
+    # Unique sorted trading dates in the stock's price series for exact trading-day counts
+    ref_dates = np.unique((df_d_ref.index if d_idx is not None else idx).date)
+    if is_market_live_now() and (ref_dates.size == 0 or today > ref_dates[-1]):
+        ref_dates = np.append(ref_dates, today)
+
+    untested, touched_5d = [], []
 
     for p in cands:
         i, prox, dist = p["first_legout_idx"], p["proximal"], p["distal"]
@@ -1139,42 +1142,64 @@ def detect_live_zones(df_primary, symbol, cmp, tf_kind, side, min_price, ap_rule
                 req_col: round(dist_pct, 2),
             })
         else:
-            last_ts, test_cnt, m_deepest = None, 0, m_cmp
+            first_ts, last_ts, test_cnt, m_deepest = None, None, 0, m_cmp
+            touch_dates = set()
             if is_htf and d_idx is not None:
                 s_d = int(d_idx.searchsorted(p["first_legout_ts"], side="right"))
                 if s_d < len(d_idx):
                     t_mask = d_mlo[s_d:] <= m_trip
                     if t_mask.any():
                         hits = np.flatnonzero(t_mask)
-                        test_cnt = int(len(hits))
-                        last_ts = d_idx[s_d + int(hits[-1])]
+                        hit_idx = d_idx[s_d + hits]
+                        touch_dates = set(hit_idx.date)
+                        test_cnt = len(touch_dates)
+                        first_ts, last_ts = hit_idx[0], hit_idx[-1]
                         m_deepest = min(float(np.min(d_mlo[s_d + hits])), m_cmp)
             elif i + 1 < n:
                 t_mask = post_lo <= m_trip
                 if t_mask.any():
                     hits = np.flatnonzero(t_mask)
-                    test_cnt = int(len(hits))
-                    last_ts = idx[i + 1 + int(hits[-1])]
+                    hit_idx = idx[i + 1 + hits]
+                    touch_dates = set(hit_idx.date)
+                    test_cnt = len(touch_dates)
+                    first_ts, last_ts = hit_idx[0], hit_idx[-1]
                     m_deepest = min(float(np.min(post_lo[hits])), m_cmp)
 
             if hit_cmp:
+                touch_dates.add(today)
+                test_cnt = max(1, len(touch_dates))
                 last_str = get_ist_now().strftime(ts_fmt) if is_intra else today_str
-                days_since = 0
-                test_cnt = max(1, test_cnt)
+                cal_days_ago = 0
+                td_days_ago = 0
+                first_date = first_ts.date() if first_ts is not None else today
             elif last_ts is not None:
                 last_str = last_ts.strftime(ts_fmt)
-                days_since = max(0, (today - last_ts.date()).days)
+                cal_days_ago = max(0, (today - last_ts.date()).days)
+                td_days_ago = int(np.sum(ref_dates > last_ts.date()))
+                first_date = first_ts.date()
             else:
-                last_str, days_since, test_cnt = today_str, 0, max(1, test_cnt)
+                last_str, cal_days_ago, td_days_ago, test_cnt = today_str, 0, 0, 1
+                first_date = today
+
+            # Keep ONLY zones that touched proximal up to 5 days ago (5 trading days or 5 calendar days)
+            if td_days_ago > MAX_TOUCH_DAYS and cal_days_ago > MAX_TOUCH_DAYS:
+                continue
+
+            first_td_ago = int(np.sum(ref_dates > first_date))
+            is_fresh_touch = (first_td_ago <= MAX_TOUCH_DAYS)
+            touch_type = "Fresh Touch (1st)" if is_fresh_touch else f"Re-test ({test_cnt}d)"
+            ago_lbl = "Today" if td_days_ago == 0 else (f"1d ({cal_days_ago} cal)" if td_days_ago == 1 and cal_days_ago != 1 else f"{td_days_ago} trading d")
 
             deepest = sgn * m_deepest
             pen_pct = max(0.0, min(100.0, ((deepest - prox) if is_short else (prox - deepest)) / zh * 100.0))
             state_lbl = "Inside Zone" if hit_cmp else ("Rejected (Below Prox)" if is_short else "Bounced (Above Prox)")
-            tested.append({
+            touched_5d.append({
                 "Gfinance ticket": f"NSE:{symbol}", "Quality": p["grade"], "Quality Notes": p["grade_note"],
-                "CMP": round(cmp, 2), "Zone State": state_lbl,
-                "Last Tested": last_str, "Tested Ago": format_zone_age(days_since), "_days_since_test": days_since,
-                "Tests": test_cnt, "Max Depth %": round(pen_pct, 1),
+                "CMP": round(cmp, 2), "Zone State": state_lbl, "Touch Type": touch_type,
+                "_is_fresh_touch": is_fresh_touch,
+                "Last Touched": last_str, "Touched Ago": ago_lbl,
+                "_td_since_touch": td_days_ago, "_cal_since_touch": cal_days_ago,
+                "Max Depth %": round(pen_pct, 1),
                 "Base date": p["base_date"], "Zone Age": format_zone_age(age_days), "_age_days": age_days,
                 "Proximal": round(prox, 2), "Distal": round(dist, 2),
                 "Legout candles": p["legout_candles"], "Legout % move": f"{p['pct_move']}%",
@@ -1182,8 +1207,8 @@ def detect_live_zones(df_primary, symbol, cmp, tf_kind, side, min_price, ap_rule
             })
 
     untested.sort(key=lambda x: x[req_col])
-    tested.sort(key=lambda x: (x["_days_since_test"], abs(x["Dist from Prox %"])))
-    return untested, tested
+    touched_5d.sort(key=lambda x: (x["_td_since_touch"], 0 if x["_is_fresh_touch"] else 1, abs(x["Dist from Prox %"])))
+    return untested, touched_5d
 
 
 # -------------------------------------------------------------
@@ -1524,7 +1549,7 @@ chart_url_fn, chart_display_rx = CHART_PLATFORMS[selected_chart_platform]
 st.sidebar.markdown("---")
 st.sidebar.title("⏳ Zone Age Filter")
 dz_age_filter = st.sidebar.selectbox("Age of Zone", DZ_AGE_OPTIONS, index=0, key="dz_age_filter",
-                                     help="Filters both Tested and Untested zones instantly without re-scanning.")
+                                     help="Filters both Proximal Touched (≤5 Days) and Untested zones instantly without re-scanning.")
 if dz_age_filter not in ("All Ages", "More than 1 Year Old"):
     dz_age_mode = st.sidebar.selectbox("Age Filter Mode", DZ_AGE_MODES, index=0, key="dz_age_mode")
 else:
@@ -1535,7 +1560,7 @@ else:
 # 6. HOME SCREEN: ZONE TYPE & TIMEFRAME + 2 TABS (TESTED / UNTESTED)
 # -------------------------------------------------------------
 st.title("🎯 NSE Demand & Supply Zone Engine")
-st.caption(f"Universe: **{selected_universe}** (CMP > ₹{min_cmp:.0f}) • A+ (Best Quality) & A (Relaxed Sharp-Move) • Intact Tested & Untested Zones")
+st.caption(f"Universe: **{selected_universe}** (CMP > ₹{min_cmp:.0f}) • A+ (Best Quality) & A (Relaxed Sharp-Move) • Proximal Touched (≤5d, Unbreached) & Untested Zones")
 
 if "scan_store" not in st.session_state:
     st.session_state["scan_store"] = {}
@@ -1579,8 +1604,9 @@ def _grade_card(title, prefix_key, defaults, base_opts, disabled=False):
 with st.expander(f"⚙️ Zone Quality Rules ({selected_tf}) — A+ (Best Quality) vs A (Relaxed Sharp-Move)"):
     o1, o2, o3 = st.columns([1.2, 1.4, 1.0])
     include_grade_a = o1.toggle("Include Grade A (Relaxed Sharp-Move) Zones", value=True, key="home_incl_grade_a")
-    distal_rule = o2.radio("Distal Break Rule (Invalidation)", ["Close beyond Distal (Default)", "Wick beyond Distal (Strict)"],
-                           index=0, horizontal=True, key="home_distal_rule")
+    distal_rule = o2.radio("Distal Breach Rule (Invalidation)", ["Wick beyond Distal (Strict)", "Close beyond Distal"],
+                           index=0, horizontal=True, key="home_distal_rule",
+                           help="Strict removes any zone whose intraday/candle wick breached Distal. Switch to Close to allow wick dips that closed back inside.")
     max_per_stock = o3.selectbox("Max Zones / Stock (Display)", [2, 3, 5, 0], index=0,
                                  format_func=lambda x: "All" if x == 0 else f"Top {x}", key="home_max_per_stock")
     strict_wick_break = distal_rule.startswith("Wick")
@@ -1630,7 +1656,7 @@ if run_scan:
                 return sym, False, [], [], f"{sym}: {e}"
 
         progress, status = st.progress(0.0), st.empty()
-        st_ = {"api": 0, "untested": [], "tested": [], "errs": []}
+        st_ = {"api": 0, "untested": [], "touched_5d": [], "errs": []}
         t0 = time.time()
         LIMITER.retries = LIMITER.failures = LIMITER.auth_errors = 0
 
@@ -1638,15 +1664,15 @@ if run_scan:
             _, called, u_r, t_r, err = res
             st_["api"] += 1 if called else 0
             st_["untested"].extend(u_r)
-            st_["tested"].extend(t_r)
+            st_["touched_5d"].extend(t_r)
             if err:
                 st_["errs"].append(err)
             if n % 5 == 0 or n == total:
                 progress.progress(min(1.0, n / total))
-                status.text(f"{selected_tf} {_zone_noun}: {n}/{total} done • {len(st_['untested'])} untested | {len(st_['tested'])} tested • {st_['api']} downloads • {time.time() - t0:.0f}s")
+                status.text(f"{selected_tf} {_zone_noun}: {n}/{total} done • {len(st_['touched_5d'])} touched ≤5d | {len(st_['untested'])} untested • {st_['api']} downloads • {time.time() - t0:.0f}s")
 
         run_pool(eligible, scan_work, on_prog)
-        msg = f"Scan complete ({selected_tf} {_zone_noun}) in {time.time() - t0:.0f}s: **{len(st_['untested'])}** Untested & **{len(st_['tested'])}** Tested (Intact) zones ({st_['api']} downloaded, {len(eligible) - st_['api']} cached)."
+        msg = f"Scan complete ({selected_tf} {_zone_noun}) in {time.time() - t0:.0f}s: **{len(st_['touched_5d'])}** Proximal Touched (≤5d, Unbreached) & **{len(st_['untested'])}** Untested zones ({st_['api']} downloaded, {len(eligible) - st_['api']} cached)."
         if LIMITER.auth_errors:
             st.error(f"DhanHQ returned {LIMITER.auth_errors} auth error(s) (401/403). Click **🔑 Login with Dhan API Key** in the sidebar and retry.")
         if LIMITER.retries or LIMITER.failures:
@@ -1654,7 +1680,7 @@ if run_scan:
         status.success(msg)
         if st_["errs"]:
             st.warning(f"{len(st_['errs'])} stocks errored, e.g. {st_['errs'][0]}")
-        st.session_state["scan_store"][store_key] = {"untested": pd.DataFrame(st_["untested"]), "tested": pd.DataFrame(st_["tested"])}
+        st.session_state["scan_store"][store_key] = {"untested": pd.DataFrame(st_["untested"]), "touched_5d": pd.DataFrame(st_["touched_5d"])}
 
 
 # -------------------------------------------------------------
@@ -1730,61 +1756,82 @@ def _export_buttons(df_disp, cols, tag, prefix_file, key_prefix):
 
 
 # -------------------------------------------------------------
-# TWO MAIN TABS: TESTED ZONES & UNTESTED ZONES
+# TWO MAIN TABS: PROXIMAL TOUCHED (≤5 DAYS) & UNTESTED ZONES
 # -------------------------------------------------------------
 cached_pair = st.session_state["scan_store"].get(store_key)
-df_tested_raw = cached_pair["tested"] if cached_pair else pd.DataFrame()
-df_untested_raw = cached_pair["untested"] if cached_pair else pd.DataFrame()
+df_touched_raw = cached_pair.get("touched_5d", pd.DataFrame()) if cached_pair else pd.DataFrame()
+df_untested_raw = cached_pair.get("untested", pd.DataFrame()) if cached_pair else pd.DataFrame()
 
-tab_tested, tab_untested = st.tabs([
-    f"🔄 Tested Zones{f' ({len(df_tested_raw)})' if not df_tested_raw.empty else ''}",
+tab_touched, tab_untested = st.tabs([
+    f"⚡ Proximal Touched (≤5 Days){f' ({len(df_touched_raw)})' if not df_touched_raw.empty else ''}",
     f"🎯 Untested Zones{f' ({len(df_untested_raw)})' if not df_untested_raw.empty else ''}",
 ])
 
-# TAB 1: TESTED ZONES
-with tab_tested:
-    if df_tested_raw.empty:
-        st.info(f"No **{selected_tf} {_zone_noun}** scanned yet (or 0 intact tested zones found). Click **'🚀 Scan {selected_tf.split()[0]} {_zone_noun}'** above.")
+# TAB 1: PROXIMAL TOUCHED (UP TO 5 DAYS AGO, DISTAL UNBREACHED)
+with tab_touched:
+    if df_touched_raw.empty:
+        st.info(
+            f"No **{selected_tf} {_zone_noun}** scanned yet (or 0 stocks touched Proximal within the last 5 days without breaching Distal). "
+            f"Click **'🚀 Scan {selected_tf.split()[0]} {_zone_noun}'** above."
+        )
     else:
-        f1, f2, f3, f4 = st.columns([1.2, 1.15, 1.15, 1.15])
-        t_grade = f1.radio("Quality Grade", ["All (A+ & A)", "A+ Only", "A Only"], 0, horizontal=True, key="t_grade_flt")
-        rec_opts = list(RECENT_TEST_WINDOWS.keys())
-        t_recent = f2.selectbox("Tested Within", rec_opts, rec_opts.index(_cfg["default_recent_test"]), key=f"t_recent_{_tf_kind}")
-        state_opts = ["All Intact Tested", "Inside Zone Now", "Rejected (Below Prox)" if _is_short else "Bounced (Above Prox)"]
-        t_state = f3.selectbox("Current Price State", state_opts, 0, key=f"t_state_{_side}")
-        t_sort = f4.selectbox("Sort By", ["Most Recently Tested", "Closest to Proximal", "Grade (A+ first)"], 0, key="t_sort")
+        f1, f2, f3, f4, f5 = st.columns([1.15, 1.0, 1.05, 1.05, 1.05])
+        t_grade = f1.radio("Quality Grade", ["All (A+ & A)", "A+ Only", "A Only"], 0, horizontal=True, key="t5_grade_flt")
+        t_days_cap = f2.selectbox("Touched Up To", [5, 4, 3, 2, 1, 0], 0,
+                                  format_func=lambda d: "Today Only" if d == 0 else f"Last {d} Day{'s' if d > 1 else ''}",
+                                  key="t5_days_cap")
+        t_day_basis = f3.selectbox("Day Count Basis", ["Trading Days", "Calendar Days"], 0, key="t5_day_basis")
+        t_touch_flt = f4.selectbox("Touch Type", ["All (≤5 Days)", "Fresh 1st Touch Only", "Inside Zone Now",
+                                                  "Rejected (Below Prox)" if _is_short else "Bounced (Above Prox)"],
+                                   0, key=f"t5_touch_flt_{_side}")
+        t_sort = f5.selectbox("Sort By", ["Most Recently Touched", "Closest to Proximal", "Grade (A+ first)"], 0, key="t5_sort")
 
-        df_t = filter_df_by_zone_age(df_tested_raw, dz_age_filter, dz_age_mode).copy()
+        df_t = filter_df_by_zone_age(df_touched_raw, dz_age_filter, dz_age_mode).copy()
         if t_grade != "All (A+ & A)":
             df_t = df_t[df_t["Quality"] == ("A+" if t_grade == "A+ Only" else "A")]
-        max_td = RECENT_TEST_WINDOWS.get(t_recent)
-        if max_td is not None and "_days_since_test" in df_t.columns:
-            df_t = df_t[df_t["_days_since_test"] <= max_td]
-        if t_state == "Inside Zone Now":
+
+        day_col = "_td_since_touch" if t_day_basis == "Trading Days" else "_cal_since_touch"
+        if day_col in df_t.columns:
+            df_t = df_t[df_t[day_col] <= t_days_cap]
+
+        if t_touch_flt == "Fresh 1st Touch Only":
+            df_t = df_t[df_t["_is_fresh_touch"] == True]
+        elif t_touch_flt == "Inside Zone Now":
             df_t = df_t[df_t["Zone State"] == "Inside Zone"]
-        elif t_state != "All Intact Tested":
-            df_t = df_t[df_t["Zone State"] == t_state]
+        elif t_touch_flt != "All (≤5 Days)":
+            df_t = df_t[df_t["Zone State"] == t_touch_flt]
 
         if df_t.empty:
-            st.warning(f"Found **{len(df_tested_raw)}** intact tested zones, but **0** match current filters (`{t_grade}` • `{t_recent}` • `{t_state}` • Age: `{dz_age_filter}`).")
+            st.warning(
+                f"Found **{len(df_touched_raw)}** zone(s) touched within 5 days, but **0** match current filters "
+                f"(`{t_grade}` • `≤{t_days_cap} {t_day_basis}` • `{t_touch_flt}` • Age: `{dz_age_filter}`)."
+            )
         else:
             df_t["_abs_dist"] = df_t["Dist from Prox %"].abs()
             df_t["_g_rank"] = np.where(df_t["Quality"] == "A+", 0, 1)
-            sort_cols = ["_abs_dist", "_days_since_test"] if t_sort == "Closest to Proximal" else (["_g_rank", "_days_since_test", "_abs_dist"] if t_sort == "Grade (A+ first)" else ["_days_since_test", "_abs_dist"])
+            df_t["_f_rank"] = np.where(df_t["_is_fresh_touch"], 0, 1)
+            sort_cols = (
+                ["_abs_dist", day_col] if t_sort == "Closest to Proximal"
+                else (["_g_rank", day_col, "_abs_dist"] if t_sort == "Grade (A+ first)"
+                      else [day_col, "_f_rank", "_abs_dist"])
+            )
             df_t = df_t.sort_values(by=sort_cols, ascending=True)
             if max_per_stock > 0:
                 df_t = df_t.groupby("Gfinance ticket", sort=False).head(max_per_stock)
             df_t = df_t.reset_index(drop=True)
 
             _metric_row([
-                (len(df_t), "Tested Intact Zones", ""),
+                (len(df_t), f"Touched ≤{t_days_cap}d (Unbreached)", ""),
                 (f"{int((df_t['Quality'] == 'A+').sum())} A+ / {int((df_t['Quality'] == 'A').sum())} A", "Quality Split", "win-text"),
+                (int(df_t["_is_fresh_touch"].sum()), "Fresh 1st Touches", ""),
                 (int((df_t["Zone State"] == "Inside Zone").sum()), "Inside Zone Right Now", ""),
-                (f"{df_t.iloc[0]['Gfinance ticket']} ({df_t.iloc[0]['Tested Ago']})", "Top Match", ""),
             ])
 
-            t_cols = ["Gfinance ticket", "Quality", "Quality Notes", "CMP", "Zone State", "Last Tested", "Tested Ago",
-                      "Tests", "Max Depth %", "Base date", "Zone Age", "Proximal", "Distal", "Legout candles", "Legout % move", "Dist from Prox %"]
+            t_cols = [
+                "Gfinance ticket", "Quality", "Quality Notes", "CMP", "Zone State", "Touch Type",
+                "Last Touched", "Touched Ago", "Max Depth %",
+                "Base date", "Zone Age", "Proximal", "Distal", "Legout candles", "Legout % move", "Dist from Prox %"
+            ]
             t_cfg = {
                 "Gfinance ticket": st.column_config.LinkColumn(
                     "Stock (Dhan NSE Chart)",
@@ -1797,9 +1844,10 @@ with tab_tested:
                 "Distal": st.column_config.NumberColumn("Distal (₹)", format="%.2f"),
                 "Dist from Prox %": st.column_config.NumberColumn("Dist from Prox (%)", format="%.2f"),
             }
-            st.markdown(f"### 🔄 Tested {selected_tf} {_zone_noun} (Intact — Distal Not Broken)")
+            _breach_lbl = "Wick Never Breached Distal" if strict_wick_break else "Close Never Breached Distal"
+            st.markdown(f"### ⚡ {selected_tf} {_zone_noun} — Touched Proximal ≤ {t_days_cap} {t_day_basis} Ago ({_breach_lbl})")
             st.dataframe(_style_quality_df(_with_chart_links(df_t[t_cols], chart_url_fn)), column_config=t_cfg, use_container_width=True, height=470, hide_index=True)
-            _export_buttons(df_t, t_cols, "Tested", "Tested", "tested")
+            _export_buttons(df_t, t_cols, "Touched ≤5d", "ProxTouched5D", "touched5d")
 
 # TAB 2: UNTESTED ZONES
 with tab_untested:
