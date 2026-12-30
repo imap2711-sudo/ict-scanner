@@ -1,4 +1,5 @@
 
+
 import base64
 import gzip
 import io
@@ -19,6 +20,7 @@ import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
+import streamlit.components.v1 as components
 
 warnings.filterwarnings("ignore")
 
@@ -43,11 +45,11 @@ IST = "Asia/Kolkata"
 WORKERS = 6
 MAX_STYLED_ROWS = 800
 
-# -------------------------------------------------------------
+# ---
 # DHANHQ API-KEY AUTHENTICATION (API Key & Secret Only)
 # Streamlit Cloud: add DHAN_CLIENT_ID, DHAN_API_KEY, DHAN_API_SECRET in Settings -> Secrets.
 # Local Windows PC: save once via sidebar (.dhan_credentials.json) or fill defaults below.
-# -------------------------------------------------------------
+# ---
 DEFAULT_DHAN_CLIENT_ID = ""
 DEFAULT_DHAN_API_KEY = ""
 DEFAULT_DHAN_API_SECRET = ""
@@ -204,9 +206,9 @@ def dhan_consume_consent(raw_token_or_url, api_key, api_secret):
     return None, f"API Key login exchange failed ({last_err})"
 
 
-# -------------------------------------------------------------
+# ---
 # NETWORK: shared session + global rate limiter
-# -------------------------------------------------------------
+# ---
 class _RateLimiter:
     def __init__(self, rps=4.0):
         self.interval = 1.0 / rps
@@ -262,9 +264,9 @@ def _post_json(url, headers, payload, timeout=(5, 15), retries=3):
     return None
 
 
-# -------------------------------------------------------------
+# ---
 # IST MARKET CLOCK & PERSISTENT INCREMENTAL CACHE
-# -------------------------------------------------------------
+# ---
 CACHE_ROOT = "dhan_market_cache"
 DAILY_CACHE_DIR = os.path.join(CACHE_ROOT, "daily")
 INTRA25_CACHE_DIR = os.path.join(CACHE_ROOT, "intraday_25m")
@@ -387,9 +389,9 @@ def import_cache_bundle_bytes(compressed_bytes):
     return restored
 
 
-# -------------------------------------------------------------
+# ---
 # DHAN 5x INTRADAY LEVERAGE LIST (1,218 stocks + 276 ETFs, zlib-packed)
-# -------------------------------------------------------------
+# ---
 _LEV_5X_STOCKS_Z = (
     "eNo9mtuyrCqThV/Fq3W3I7p7R/zRt6iolAgsQKuc7/8g/Y20ZsdakqM8AUkeRuL89z//lZMf/j1CmoMb/vPvkXNqg3Pz5uq2TKDa"
     "w1zPtT2Q+x5QuOEAXo4r46gj9+ctbpxcCd1F0KxmqWrjqLZ6tS26g5dPOryOy089V1DgOHzL0enX2Z3eP7sUfOLkL+wPWKv36YEl"
@@ -501,9 +503,9 @@ def load_leverage_lists():
     return LEVERAGE_5X_STOCKS, LEVERAGE_5X_ETFS
 
 
-# -------------------------------------------------------------
+# ---
 # 1. NSE UNIVERSE & DHAN SCRIP MASTER
-# -------------------------------------------------------------
+# ---
 SCRIP_MASTER_CACHE = os.path.join(CACHE_ROOT, "scrip_master_nse_eq.json")
 SCRIP_NAMES_CACHE = os.path.join(CACHE_ROOT, "scrip_names_nse_eq.json")
 NSE_NAMES_CACHE = os.path.join(CACHE_ROOT, "nse_company_names.json")
@@ -600,9 +602,9 @@ def get_mapped_universe(universe_choice, include_etfs=False):
     return [(s, dhan_map[s]) for s in fallback if s in dhan_map]
 
 
-# -------------------------------------------------------------
+# ---
 # 2. INCREMENTAL DHANHQ FETCHERS
-# -------------------------------------------------------------
+# ---
 def fetch_dhan_ltp_batch(security_ids, client_id, access_token):
     headers = {
         "Content-Type": "application/json", "Accept": "application/json",
@@ -791,9 +793,9 @@ def get_special_session_dates(df, check_start_time=True, min_start_cutoff_hm=(10
     return special
 
 
-# -------------------------------------------------------------
+# ---
 # 3. TIMEFRAME CONFIG, HTF BUILDERS & A+ / A ZONE ENGINE
-# -------------------------------------------------------------
+# ---
 ZONE_TYPES = ["Demand Zone (Long)", "Supply Zone (Short)"]
 SCAN_TIMEFRAMES = [
     "75-Min (75m)", "125-Min (125m)", "Daily (1D)", "Weekly (1W)",
@@ -1211,9 +1213,9 @@ def detect_live_zones(df_primary, symbol, cmp, tf_kind, side, min_price, ap_rule
     return untested, touched_5d
 
 
-# -------------------------------------------------------------
+# ---
 # 4. PARALLEL RUNNER
-# -------------------------------------------------------------
+# ---
 def run_pool(items, work, on_progress):
     ex = ThreadPoolExecutor(max_workers=WORKERS)
     out = []
@@ -1233,9 +1235,9 @@ def eligible_by_price(scan_universe, ltp_map, min_price):
     return [(sym, sid) for sym, sid in scan_universe if (sid not in ltp_map) or (ltp_map[sid] > min_price)]
 
 
-# -------------------------------------------------------------
+# ---
 # 5. SIDEBAR
-# -------------------------------------------------------------
+# ---
 st.sidebar.title("🔑 DhanHQ API Key Login")
 
 if "_creds_loaded" not in st.session_state:
@@ -1508,10 +1510,6 @@ def build_dhan_chart_url(sym, name_map):
 _nse_name_map = _fetch_nse_company_names()
 
 CHART_PLATFORMS = {
-    "Dhan TradingView (tv.dhan.co)": (
-        lambda sym: f"https://tv.dhan.co/#NSE:{quote(sym.strip().upper(), safe='-_&')}",
-        r"#(.+)$",
-    ),
     "Dhan Live Chart (dhan.co — Per-Stock NSE)": (
         lambda sym: build_dhan_chart_url(sym, _nse_name_map),
         r"#(.+)$",
@@ -1520,16 +1518,24 @@ CHART_PLATFORMS = {
         lambda sym: f"https://in.tradingview.com/chart/?symbol=NSE:{quote(sym.replace('&', '_').replace('-', '_'), safe='_')}#NSE:{quote(sym, safe='-_&')}",
         r"#(.+)$",
     ),
+    "Dhan TradingCharts (charts.dhan.co)": (
+        lambda sym: f"https://charts.dhan.co/#NSE:{quote(sym.strip().upper(), safe='-_&')}",
+        r"#(.+)$",
+    ),
+    "TradingCharts Standalone (tradingcharts.co)": (
+        lambda sym: f"https://tradingcharts.co/terminal#NSE:{quote(sym.strip().upper(), safe='-_&')}",
+        r"#(.+)$",
+    ),
+    "Dhan TradingView (tv.dhan.co)": (
+        lambda sym: f"https://tv.dhan.co/#NSE:{quote(sym.strip().upper(), safe='-_&')}",
+        r"#(.+)$",
+    ),
     "Chartink (NSE)": (
         lambda sym: f"https://chartink.com/stocks-new?symbol={quote(sym, safe='-_')}#NSE:{quote(sym, safe='-_&')}",
         r"#(.+)$",
     ),
     "Screener.in (NSE)": (
         lambda sym: f"https://www.screener.in/company/{quote(sym, safe='-_')}/#NSE:{quote(sym, safe='-_&')}",
-        r"#(.+)$",
-    ),
-    "Google Finance (NSE)": (
-        lambda sym: f"https://www.google.com/finance/quote/{quote(sym, safe='-_')}:NSE#NSE:{quote(sym, safe='-_&')}",
         r"#(.+)$",
     ),
 }
@@ -1542,7 +1548,7 @@ selected_chart_platform = st.sidebar.selectbox(
     list(CHART_PLATFORMS.keys()),
     index=0,
     key="sb_chart_platform",
-    help="Default opens https://tv.dhan.co/ directly (uses a clean URL hash so tv.dhan.co loads without error; type the ticker or import the tv.dhan.co Watchlist file below to cycle all scanned stocks). Switch to Dhan Live Chart (dhan.co) or TradingView India for auto-loaded per-stock charts.",
+    help="Dhan Live Chart & TradingView India open the exact clicked stock. charts.dhan.co, tradingcharts.co, and tv.dhan.co do not support ?symbol= URLs — use the built-in Interactive Chart Preview or Bulk Watchlist Export below each table.",
 )
 chart_url_fn, chart_display_rx = CHART_PLATFORMS[selected_chart_platform]
 
@@ -1556,9 +1562,9 @@ else:
     dz_age_mode = DZ_AGE_MODES[0]
 
 
-# -------------------------------------------------------------
+# ---
 # 6. HOME SCREEN: ZONE TYPE & TIMEFRAME + 2 TABS (TESTED / UNTESTED)
-# -------------------------------------------------------------
+# ---
 st.title("🎯 NSE Demand & Supply Zone Engine")
 st.caption(f"Universe: **{selected_universe}** (CMP > ₹{min_cmp:.0f}) • A+ (Best Quality) & A (Relaxed Sharp-Move) • Proximal Touched (≤5d, Unbreached) & Untested Zones")
 
@@ -1651,6 +1657,10 @@ if run_scan:
                     include_grade_a=include_grade_a, buffer_pct=test_buffer_pct / 100.0,
                     allow_pause=allow_pause_candle, strict_wick_break=strict_wick_break,
                 )
+                for _row in u_r:
+                    _row["_sid"] = sid
+                for _row in t_r:
+                    _row["_sid"] = sid
                 return sym, called, u_r, t_r, None
             except Exception as e:
                 return sym, False, [], [], f"{sym}: {e}"
@@ -1683,9 +1693,9 @@ if run_scan:
         st.session_state["scan_store"][store_key] = {"untested": pd.DataFrame(st_["untested"]), "touched_5d": pd.DataFrame(st_["touched_5d"])}
 
 
-# -------------------------------------------------------------
+# ---
 # TABLE & EXPORT HELPERS
-# -------------------------------------------------------------
+# ---
 def _col_letter(idx):
     return chr(ord("A") + idx)
 
@@ -1730,12 +1740,116 @@ def _metric_row(items):
         col.markdown(f'<div class="metric-box"><div class="metric-val {cls}">{val}</div><div class="metric-lbl">{lbl}</div></div>', unsafe_allow_html=True)
 
 
+def _load_chart_bars_for_preview(sid, tf_kind):
+    if not sid:
+        return None
+    if tf_kind in ("75m", "125m"):
+        df_25 = _load_cached_df(os.path.join(INTRA25_CACHE_DIR, f"{sid}.pkl"))
+        df_b = build_75m_bars(df_25) if tf_kind == "75m" else build_125m_bars(df_25)
+    else:
+        df_d = _load_cached_df(os.path.join(DAILY_CACHE_DIR, f"{sid}.pkl"))
+        if df_d is None or df_d.empty:
+            return None
+        if tf_kind in HTF_BUILDERS:
+            df_b, df_run = HTF_BUILDERS[tf_kind](df_d)
+            if df_b is not None and not df_run.empty:
+                run_row = pd.DataFrame([{
+                    "Open": float(df_run["Open"].iloc[0]), "High": float(df_run["High"].max()),
+                    "Low": float(df_run["Low"].min()), "Close": float(df_run["Close"].iloc[-1]),
+                    "Volume": float(df_run["Volume"].sum()),
+                }], index=[df_run.index[-1]])
+                df_b = pd.concat([df_b, run_row])
+        else:
+            df_b = df_d
+    return df_b.tail(180) if (df_b is not None and not df_b.empty) else None
+
+
+def _render_zone_chart_preview(df_rows, key_prefix, selected_idx=None):
+    if df_rows is None or df_rows.empty:
+        return
+    n_rows = len(df_rows)
+    labels = [
+        f"{r['Gfinance ticket'].split(':', 1)[-1]} | {r['Quality']} | Prox ₹{r['Proximal']} – Dist ₹{r['Distal']} | Base: {r['Base date']}"
+        for _, r in df_rows.iterrows()
+    ]
+    pk_key, prev_key = f"chart_pick_{key_prefix}", f"_prev_sel_{key_prefix}"
+    if selected_idx is not None and 0 <= selected_idx < n_rows and selected_idx != st.session_state.get(prev_key):
+        st.session_state[pk_key] = selected_idx
+        st.session_state[prev_key] = selected_idx
+    if pk_key in st.session_state and not (0 <= st.session_state[pk_key] < n_rows):
+        st.session_state[pk_key] = 0
+
+    with st.expander("📈 Instant Zone Chart Preview & Dhan TradingCharts (TC) Bar", expanded=True):
+        q1, q2, q3, q4, q5 = st.columns([2.2, 0.85, 0.95, 0.95, 0.95])
+        pick = q1.selectbox("Select stock (or click a row above)", range(n_rows), index=0,
+                            format_func=lambda idx: labels[idx], key=pk_key)
+        row = df_rows.iloc[pick]
+        sym = str(row["Gfinance ticket"]).split(":", 1)[-1].strip()
+        sid = str(row.get("_sid", "")).strip() or get_dhan_scrip_master().get(sym, "")
+
+        with q2:
+            st.write("")
+            components.html(
+                f"""<button onclick="navigator.clipboard.writeText('{sym}');this.innerText='✅ Copied';setTimeout(()=>this.innerText='📋 {sym}',1400);"
+                style="width:100%;height:38px;background:#1e293b;color:#f8fafc;border:1px solid #475569;border-radius:8px;cursor:pointer;font:600 12px sans-serif;">
+                📋 {sym}</button>""",
+                height=44,
+            )
+        q3.write("")
+        q3.link_button("📊 charts.dhan.co", "https://charts.dhan.co/", use_container_width=True)
+        q4.write("")
+        q4.link_button("⚡ tradingcharts.co", "https://tradingcharts.co/terminal", use_container_width=True)
+        q5.write("")
+        q5.link_button("🎯 Dhan Chart", build_dhan_chart_url(sym, _nse_name_map), use_container_width=True)
+
+        df_bars = _load_chart_bars_for_preview(sid, _tf_kind)
+        if df_bars is None or df_bars.empty:
+            st.caption("Run a scan to cache OHLC candles for instant in-app zone preview.")
+            return
+
+        is_intra = _tf_kind in ("75m", "125m")
+        candles = [
+            {"time": (int(ts.timestamp()) + 19800 if is_intra else ts.strftime("%Y-%m-%d")),
+             "open": round(float(r["Open"]), 2), "high": round(float(r["High"]), 2),
+             "low": round(float(r["Low"]), 2), "close": round(float(r["Close"]), 2)}
+            for ts, r in df_bars.iterrows()
+        ]
+        prox, dist, cmp_v = float(row["Proximal"]), float(row["Distal"]), float(row["CMP"])
+        z_hi, z_lo = max(prox, dist), min(prox, dist)
+        z_fill = "rgba(239,68,68,0.22)" if _is_short else "rgba(16,185,129,0.22)"
+        z_edge = "#ef4444" if _is_short else "#10b981"
+        payload_js = json.dumps({"c": candles, "p": prox, "d": dist, "hi": z_hi, "lo": z_lo,
+                                 "f": z_fill, "e": z_edge, "i": is_intra})
+        chart_html = (
+            f'<div style="position:relative;width:100%;height:370px;background:#0f172a;border:1px solid #334155;border-radius:8px;overflow:hidden;">'
+            f'<div style="position:absolute;top:8px;left:10px;z-index:5;color:#e2e8f0;font:600 12px monospace;background:rgba(15,23,42,.78);padding:4px 8px;border-radius:6px;">'
+            f'NSE:{sym} • {selected_tf} • {_zone_short} ({row["Quality"]}) • Prox ₹{prox:.2f} | Dist ₹{dist:.2f} | CMP ₹{cmp_v:.2f}</div>'
+            f'<div id="tvc" style="width:100%;height:100%;"></div></div>'
+            f'<script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>'
+            f'<script>const D={payload_js},el=document.getElementById("tvc");'
+            f'if(typeof LightweightCharts!=="undefined"){{const ch=LightweightCharts.createChart(el,{{width:el.clientWidth,height:370,'
+            f'layout:{{background:{{color:"#0f172a"}},textColor:"#cbd5e1"}},grid:{{vertLines:{{color:"#1e293b"}},horzLines:{{color:"#1e293b"}}}},'
+            f'rightPriceScale:{{borderColor:"#334155"}},timeScale:{{borderColor:"#334155",timeVisible:D.i}}}});'
+            f'const cs=ch.addCandlestickSeries({{upColor:"#10b981",downColor:"#ef4444",borderVisible:false,wickUpColor:"#10b981",wickDownColor:"#ef4444"}});'
+            f'cs.setData(D.c);'
+            f'const z=ch.addBaselineSeries({{baseValue:{{type:"price",price:D.lo}},topFillColor1:D.f,topFillColor2:D.f,'
+            f'topLineColor:"rgba(0,0,0,0)",bottomFillColor1:"rgba(0,0,0,0)",bottomFillColor2:"rgba(0,0,0,0)",bottomLineColor:"rgba(0,0,0,0)",'
+            f'lineWidth:0,priceLineVisible:false,lastValueVisible:false,crosshairMarkerVisible:false}});'
+            f'z.setData(D.c.map(x=>({{time:x.time,value:D.hi}})));'
+            f'cs.createPriceLine({{price:D.p,color:D.e,lineWidth:2,lineStyle:0,axisLabelVisible:true,title:"PROX"}});'
+            f'cs.createPriceLine({{price:D.d,color:"#f59e0b",lineWidth:2,lineStyle:2,axisLabelVisible:true,title:"DIST"}});'
+            f'ch.timeScale().fitContent();window.addEventListener("resize",()=>ch.applyOptions({{width:el.clientWidth}}));}}'
+            f'else{{el.innerHTML="<div style=\'color:#94a3b8;padding:40px;text-align:center;font-family:sans-serif\'>Chart library blocked offline — use Dhan buttons above.</div>";}}</script>'
+        )
+        components.html(chart_html, height=380)
+
+
 def _export_buttons(df_disp, cols, tag, prefix_file, key_prefix):
     uniq_syms = list(dict.fromkeys(
         s.split(":", 1)[-1].strip() for s in df_disp["Gfinance ticket"].astype(str)
     ))
     dhan_wl_txt = "\n".join(uniq_syms)
-    c1, c2, c3, c4 = st.columns([1.15, 1.25, 1.35, 0.95])
+    c1, c2, c3, c4, c5 = st.columns([1.05, 1.15, 1.3, 0.9, 0.95])
     c1.download_button(
         f"📥 {tag} {_zone_short} CSV", data=df_disp[cols].to_csv(index=False).encode("utf-8"),
         file_name=f"Dhan_{prefix_file}_{_tf_kind}_{_zone_short}_{selected_universe.split()[0]}_{datetime.now().strftime('%Y-%m-%d')}.csv",
@@ -1747,17 +1861,18 @@ def _export_buttons(df_disp, cols, tag, prefix_file, key_prefix):
         mime="text/tab-separated-values", use_container_width=True, key=f"dl_{key_prefix}_tsv",
     )
     c3.download_button(
-        f"📤 tv.dhan.co Watchlist ({len(uniq_syms)})", data=dhan_wl_txt.encode("utf-8"),
-        file_name=f"tv_dhan_{prefix_file}_{_tf_kind}_{_zone_short}_{datetime.now().strftime('%Y-%m-%d')}.txt",
+        f"📤 Dhan TC / TV Watchlist ({len(uniq_syms)})", data=dhan_wl_txt.encode("utf-8"),
+        file_name=f"dhan_watchlist_{prefix_file}_{_tf_kind}_{_zone_short}_{datetime.now().strftime('%Y-%m-%d')}.txt",
         mime="text/plain", use_container_width=True, key=f"dl_{key_prefix}_dhan_wl",
-        help="Import into tv.dhan.co via User Settings -> Charts -> Import to Watchlist to cycle all charts directly on Dhan.",
+        help="Import into tradingcharts.co, charts.dhan.co, or tv.dhan.co via Import Watchlist, then press Spacebar / Down-Arrow to cycle all charts.",
     )
-    c4.link_button("📈 Open tv.dhan.co", "https://tv.dhan.co/", use_container_width=True)
+    c4.link_button("📊 charts.dhan.co", "https://charts.dhan.co/", use_container_width=True)
+    c5.link_button("⚡ tradingcharts.co", "https://tradingcharts.co/terminal", use_container_width=True)
 
 
-# -------------------------------------------------------------
+# ---
 # TWO MAIN TABS: PROXIMAL TOUCHED (≤5 DAYS) & UNTESTED ZONES
-# -------------------------------------------------------------
+# ---
 cached_pair = st.session_state["scan_store"].get(store_key)
 df_touched_raw = cached_pair.get("touched_5d", pd.DataFrame()) if cached_pair else pd.DataFrame()
 df_untested_raw = cached_pair.get("untested", pd.DataFrame()) if cached_pair else pd.DataFrame()
@@ -1846,7 +1961,13 @@ with tab_touched:
             }
             _breach_lbl = "Wick Never Breached Distal" if strict_wick_break else "Close Never Breached Distal"
             st.markdown(f"### ⚡ {selected_tf} {_zone_noun} — Touched Proximal ≤ {t_days_cap} {t_day_basis} Ago ({_breach_lbl})")
-            st.dataframe(_style_quality_df(_with_chart_links(df_t[t_cols], chart_url_fn)), column_config=t_cfg, use_container_width=True, height=470, hide_index=True)
+            _t_ev = st.dataframe(
+                _style_quality_df(_with_chart_links(df_t[t_cols], chart_url_fn)), column_config=t_cfg,
+                use_container_width=True, height=420, hide_index=True,
+                on_select="rerun", selection_mode="single-row", key="df_sel_touched5d",
+            )
+            _t_sel = _t_ev.selection.rows[0] if (_t_ev and getattr(_t_ev, "selection", None) and _t_ev.selection.rows) else None
+            _render_zone_chart_preview(df_t, "touched5d", _t_sel)
             _export_buttons(df_t, t_cols, "Touched ≤5d", "ProxTouched5D", "touched5d")
 
 # TAB 2: UNTESTED ZONES
@@ -1894,5 +2015,11 @@ with tab_untested:
                 req_col: st.column_config.NumberColumn(req_col.replace("%", "(%)"), format="%.2f"),
             }
             st.markdown(f"### 🎯 Untested {selected_tf} {_zone_noun}")
-            st.dataframe(_style_quality_df(_with_chart_links(df_u[u_cols], chart_url_fn)), column_config=u_cfg, use_container_width=True, height=470, hide_index=True)
+            _u_ev = st.dataframe(
+                _style_quality_df(_with_chart_links(df_u[u_cols], chart_url_fn)), column_config=u_cfg,
+                use_container_width=True, height=420, hide_index=True,
+                on_select="rerun", selection_mode="single-row", key="df_sel_untested",
+            )
+            _u_sel = _u_ev.selection.rows[0] if (_u_ev and getattr(_u_ev, "selection", None) and _u_ev.selection.rows) else None
+            _render_zone_chart_preview(df_u, "untested", _u_sel)
             _export_buttons(df_u, u_cols, "Untested", "Untested", "untested")
